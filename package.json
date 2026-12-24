@@ -1,7 +1,7 @@
 {
   "name": "talking-timer",
   "private": true,
-  "version": "2.0.0",
+  "version": "3.0.0",
   "description": "말하는 교실 타이머 — 한국어 음성과 큰 숫자로 남은 시간을 알려주는 교실용 타이머",
   "type": "module",
   "scripts": {
@@ -12,7 +12,9 @@
     "test": "vitest run",
     "test:watch": "vitest",
     "test:e2e": "npm run build && playwright test",
-    "test:all": "npm run test && npm run test:e2e"
+    "test:all": "npm run test && npm run test:e2e",
+    "check:bundle": "node scripts/check-bundle-size.mjs",
+    "audit:lighthouse": "node scripts/lighthouse-audit.mjs"
   },
   "devDependencies": {
     "@axe-core/playwright": "^4.14.1",

@@ -235,7 +235,7 @@ test.describe("앱 정보·설치·PWA 바로가기", () => {
     await preparePage(page, { speech: "multi", audio: false });
     await page.goto("/#/settings");
 
-    await expect(page.locator("#app-version")).toHaveText("v2.0.0");
+    await expect(page.locator("#app-version")).toHaveText("v3.0.0");
     await expect(page.locator(".app-link")).toHaveAttribute(
       "href",
       "https://wbmaker2.github.io/talking-timer/",

@@ -3,6 +3,7 @@ import {
   findBuiltInPreset,
   isPresetId,
 } from "../domain/presets";
+import { isExtraFiredId } from "../domain/milestones";
 import { sanitizeSequenceRun } from "../domain/sequences";
 import {
   MAX_MINUTES,
@@ -16,11 +17,13 @@ import type {
   ActiveTimerStatus,
   AutoReturnSeconds,
   ChimePattern,
+  DisplaySize,
   FocusSound,
   Milestone,
   PresetId,
   RecentPreset,
   SequenceRun,
+  SequenceTransitionSeconds,
   Settings,
   Theme,
   TimerKind,
@@ -36,6 +39,8 @@ export const STORAGE_KEYS = {
   recent: `${STORAGE_NAMESPACE}:recent`,
   announcements: `${STORAGE_NAMESPACE}:announcements`,
   sequences: `${STORAGE_NAMESPACE}:sequences`,
+  presets: `${STORAGE_NAMESPACE}:presets`,
+  milestones: `${STORAGE_NAMESPACE}:milestones`,
 } as const;
 
 export const LEGACY_V1_KEYS = {
@@ -48,18 +53,24 @@ export const DEFAULT_SETTINGS: Readonly<Settings> = Object.freeze({
   voiceEnabled: true,
   voiceRate: 1.0,
   preferredVoiceURI: null,
+  speechVolume: 100,
   announce5: true,
   announce1: true,
   announce10: false,
   chimeEnabled: true,
   chimePattern: "double",
+  chimeVolume: 70,
   focusSound: "none",
   focusVolume: 40,
   theme: "light",
+  followSystemTheme: false,
+  displaySize: "normal",
   reducedMotion: false,
   examMode: false,
   fullscreenOnStart: false,
   autoReturnSeconds: 0,
+  sequenceTransitionSeconds: 3,
+  notifyOnFinish: false,
   wakeLock: true,
   customMinutes: 25,
 });
@@ -79,6 +90,8 @@ const FOCUS_SOUNDS: readonly FocusSound[] = [
 const THEMES: readonly Theme[] = ["light", "dark", "contrast", "chalkboard"];
 const CHIME_PATTERNS: readonly ChimePattern[] = ["double", "triple"];
 const AUTO_RETURN_SECONDS: readonly AutoReturnSeconds[] = [0, 10, 30];
+const SEQUENCE_TRANSITION_SECONDS: readonly SequenceTransitionSeconds[] = [0, 3, 5, 10];
+const DISPLAY_SIZES: readonly DisplaySize[] = ["normal", "large"];
 const KINDS: readonly TimerKind[] = ["focus", "break"];
 const STATUSES: readonly ActiveTimerStatus[] = ["running", "paused", "finished"];
 const MILESTONES: readonly Milestone[] = [
@@ -88,6 +101,7 @@ const MILESTONES: readonly Milestone[] = [
   "sec10",
   "finish",
 ];
+const MAX_STAT_MS = 24 * 60 * 60 * 1000;
 
 export interface KeyValueStorage {
   getItem(key: string): string | null;
@@ -118,6 +132,15 @@ function isFiniteNumber(value: unknown): value is number {
 
 function isOneOf<T extends string>(value: unknown, allowed: readonly T[]): value is T {
   return typeof value === "string" && (allowed as readonly string[]).includes(value);
+}
+
+function isValidRuntimeId(value: unknown): value is string {
+  return (
+    typeof value === "string" &&
+    value.length >= 1 &&
+    value.length <= 64 &&
+    /^[A-Za-z0-9._-]+$/.test(value)
+  );
 }
 
 function readJson(storage: KeyValueStorage | null, key: string): unknown {
@@ -176,10 +199,12 @@ export function sanitizeSettings(raw: unknown): Settings {
         ? raw.preferredVoiceURI.trim()
         : defaults.preferredVoiceURI;
 
-  const focusVolume =
-    isFiniteNumber(raw.focusVolume) && raw.focusVolume >= 0 && raw.focusVolume <= 100
-      ? Math.round(raw.focusVolume)
-      : defaults.focusVolume;
+  const percent = (key: "speechVolume" | "chimeVolume" | "focusVolume"): number => {
+    const value = raw[key];
+    return isFiniteNumber(value) && value >= 0 && value <= 100
+      ? Math.round(value)
+      : defaults[key];
+  };
 
   const customMinutes =
     isFiniteNumber(raw.customMinutes) &&
@@ -195,12 +220,19 @@ export function sanitizeSettings(raw: unknown): Settings {
     ? (raw.autoReturnSeconds as AutoReturnSeconds)
     : defaults.autoReturnSeconds;
 
+  const sequenceTransitionSeconds = SEQUENCE_TRANSITION_SECONDS.includes(
+    raw.sequenceTransitionSeconds as SequenceTransitionSeconds,
+  )
+    ? (raw.sequenceTransitionSeconds as SequenceTransitionSeconds)
+    : defaults.sequenceTransitionSeconds;
+
   return {
     voiceEnabled: bool("voiceEnabled"),
     voiceRate: VOICE_RATES.includes(raw.voiceRate as VoiceRate)
       ? (raw.voiceRate as VoiceRate)
       : defaults.voiceRate,
     preferredVoiceURI: preferredVoice,
+    speechVolume: percent("speechVolume"),
     announce5: bool("announce5"),
     announce1: bool("announce1"),
     announce10: bool("announce10"),
@@ -208,15 +240,22 @@ export function sanitizeSettings(raw: unknown): Settings {
     chimePattern: isOneOf(raw.chimePattern, CHIME_PATTERNS)
       ? raw.chimePattern
       : defaults.chimePattern,
+    chimeVolume: percent("chimeVolume"),
     focusSound: isOneOf(raw.focusSound, FOCUS_SOUNDS)
       ? raw.focusSound
       : defaults.focusSound,
-    focusVolume,
+    focusVolume: percent("focusVolume"),
     theme: isOneOf(raw.theme, THEMES) ? raw.theme : defaults.theme,
+    followSystemTheme: bool("followSystemTheme"),
+    displaySize: isOneOf(raw.displaySize, DISPLAY_SIZES)
+      ? raw.displaySize
+      : defaults.displaySize,
     reducedMotion: bool("reducedMotion"),
     examMode: bool("examMode"),
     fullscreenOnStart: bool("fullscreenOnStart"),
     autoReturnSeconds,
+    sequenceTransitionSeconds,
+    notifyOnFinish: bool("notifyOnFinish"),
     wakeLock: bool("wakeLock"),
     customMinutes,
   };
@@ -238,8 +277,8 @@ export function saveSettings(
 /* Recent presets                                                             */
 /* -------------------------------------------------------------------------- */
 
-function recentKey(entry: Pick<RecentPreset, "presetId" | "minutes">): string {
-  return `${entry.presetId}:${entry.minutes}`;
+function recentKey(entry: Pick<RecentPreset, "presetId" | "minutes" | "userPresetId">): string {
+  return `${entry.userPresetId ?? ""}:${entry.presetId}:${entry.minutes}`;
 }
 
 export function sanitizeRecent(raw: unknown): RecentPreset[] {
@@ -264,6 +303,13 @@ export function sanitizeRecent(raw: unknown): RecentPreset[] {
       minutes: item.minutes,
       usedAt: item.usedAt,
     };
+    if (item.presetId === "custom") {
+      if (isValidRuntimeId(item.userPresetId)) entry.userPresetId = item.userPresetId;
+      if (typeof item.label === "string") {
+        const label = item.label.trim();
+        if (label.length >= 1 && label.length <= 20) entry.label = label;
+      }
+    }
     const key = recentKey(entry);
     const existing = byKey.get(key);
     if (!existing || entry.usedAt > existing.usedAt) byKey.set(key, entry);
@@ -299,12 +345,16 @@ export function addRecent(
 }
 
 export function recentLabel(entry: RecentPreset): string {
-  if (entry.presetId === "custom") return `${entry.minutes}분`;
+  if (entry.presetId === "custom") {
+    return entry.label ?? `${entry.minutes}분`;
+  }
   return findBuiltInPreset(entry.presetId)?.label ?? `${entry.minutes}분`;
 }
 
 export function recentTimerLabel(entry: RecentPreset): string {
-  if (entry.presetId === "custom") return customTimerLabel(entry.minutes);
+  if (entry.presetId === "custom") {
+    return entry.label ?? customTimerLabel(entry.minutes);
+  }
   return findBuiltInPreset(entry.presetId)?.label ?? customTimerLabel(entry.minutes);
 }
 
@@ -312,8 +362,10 @@ export function recentTimerLabel(entry: RecentPreset): string {
 /* Active timer                                                               */
 /* -------------------------------------------------------------------------- */
 
-function isMilestone(value: unknown): value is Milestone {
-  return typeof value === "string" && (MILESTONES as readonly string[]).includes(value);
+function isValidFiredEntry(value: unknown): value is string {
+  if (typeof value !== "string") return false;
+  if ((MILESTONES as readonly string[]).includes(value)) return true;
+  return isExtraFiredId(value);
 }
 
 export function sanitizeActive(raw: unknown): ActiveTimer | null {
@@ -336,7 +388,7 @@ export function sanitizeActive(raw: unknown): ActiveTimer | null {
   if (label.length === 0 || label.length > 80) return null;
 
   const fired = Array.isArray(raw.fired)
-    ? canonicalFired(raw.fired.filter(isMilestone))
+    ? canonicalFired(raw.fired.filter(isValidFiredEntry))
     : [];
 
   let sequence: SequenceRun | null = null;
@@ -395,6 +447,26 @@ export function sanitizeActive(raw: unknown): ActiveTimer | null {
   }
 
   if (sequence) active.sequence = sequence;
+  if (isValidRuntimeId(raw.owner)) active.owner = raw.owner;
+  if (raw.presetId === "custom" && isValidRuntimeId(raw.userPresetId)) {
+    active.userPresetId = raw.userPresetId;
+  }
+  if (isRecord(raw.stats)) {
+    const extendedMs = raw.stats.extendedMs;
+    const reducedMs = raw.stats.reducedMs;
+    if (
+      isFiniteNumber(extendedMs) &&
+      isFiniteNumber(reducedMs) &&
+      extendedMs >= 0 &&
+      extendedMs <= MAX_STAT_MS &&
+      reducedMs >= 0 &&
+      reducedMs <= MAX_STAT_MS
+    ) {
+      const ext = Math.round(extendedMs);
+      const red = Math.round(reducedMs);
+      if (ext > 0 || red > 0) active.stats = { extendedMs: ext, reducedMs: red };
+    }
+  }
   return active;
 }
 

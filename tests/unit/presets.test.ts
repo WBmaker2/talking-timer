@@ -119,10 +119,30 @@ describe("built-in presets", () => {
     expect(resolveAnnouncements("presentation3", 3 * 60_000, {
       group5: { start: "다른 프리셋" },
     }).start).toBe("3분 발표를 시작합니다.");
-    // overrides do not affect custom timer templates
-    expect(resolveAnnouncements("custom", 25 * 60_000, {
-      custom: { start: "무시" },
-    } as never).start).toBe("이십오분 타이머를 시작합니다.");
+    // custom timers have their own override entry shared with user presets
+    expect(
+      resolveAnnouncements("custom", 25 * 60_000, {
+        custom: { start: "{분}분 집중 시작!" },
+      }).start,
+    ).toBe("이십오분 집중 시작!");
+    // untouched custom timers keep their defaults
+    expect(resolveAnnouncements("custom", 25 * 60_000).start).toBe(
+      "이십오분 타이머를 시작합니다.",
+    );
+  });
+
+  it("applies overrides to every milestone field", () => {
+    const resolved = resolveAnnouncements("exam20", 20 * 60_000, {
+      exam20: {
+        min5: "5분 남았습니다. 서술형을 확인하세요.",
+        min1: "1분 남았습니다. 이름을 확인하세요.",
+        sec10: "10초 남았습니다. 답안을 덮으세요.",
+      },
+    });
+    expect(resolved.min5).toBe("5분 남았습니다. 서술형을 확인하세요.");
+    expect(resolved.min1).toBe("1분 남았습니다. 이름을 확인하세요.");
+    expect(resolved.sec10).toBe("10초 남았습니다. 답안을 덮으세요.");
+    expect(resolved.start).toBe("평가를 시작합니다. 20분 있습니다.");
   });
 
   it("lets overrides change start and finish of custom built-in templates like exam20", () => {

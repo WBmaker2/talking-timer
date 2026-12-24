@@ -1,6 +1,13 @@
 import { sanitizeAnnouncementOverrides } from "../domain/library";
+import { sanitizeExtraMilestones } from "../domain/milestones";
 import { sanitizeUserSequences } from "../domain/sequences";
-import type { AnnouncementOverrides, SequenceTemplate } from "../domain/types";
+import { sanitizeUserPresets } from "../domain/user-presets";
+import type {
+  AnnouncementOverrides,
+  ExtraMilestone,
+  SequenceTemplate,
+  UserPreset,
+} from "../domain/types";
 import { STORAGE_KEYS, type KeyValueStorage } from "./local";
 
 function resolveStorage(storage?: KeyValueStorage | null): KeyValueStorage | null {
@@ -73,5 +80,41 @@ export function saveUserSequences(
     resolveStorage(storage),
     STORAGE_KEYS.sequences,
     sanitizeUserSequences(sequences),
+  );
+}
+
+export function loadUserPresets(
+  storage?: KeyValueStorage | null,
+): UserPreset[] {
+  return sanitizeUserPresets(readJson(resolveStorage(storage), STORAGE_KEYS.presets));
+}
+
+export function saveUserPresets(
+  presets: readonly UserPreset[],
+  storage?: KeyValueStorage | null,
+): boolean {
+  return writeJson(
+    resolveStorage(storage),
+    STORAGE_KEYS.presets,
+    sanitizeUserPresets(presets),
+  );
+}
+
+export function loadExtraMilestones(
+  storage?: KeyValueStorage | null,
+): ExtraMilestone[] {
+  return sanitizeExtraMilestones(
+    readJson(resolveStorage(storage), STORAGE_KEYS.milestones),
+  );
+}
+
+export function saveExtraMilestones(
+  milestones: readonly ExtraMilestone[],
+  storage?: KeyValueStorage | null,
+): boolean {
+  return writeJson(
+    resolveStorage(storage),
+    STORAGE_KEYS.milestones,
+    sanitizeExtraMilestones(milestones),
   );
 }

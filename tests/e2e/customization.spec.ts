@@ -245,11 +245,12 @@ test.describe("JSON 내보내기·가져오기", () => {
     const parsed = JSON.parse(exportedText);
     expect(parsed).toMatchObject({
       format: "talking-timer-library",
-      version: 2,
+      version: 3,
       announcements: seedAnnouncements,
       sequences: seedSequences,
     });
     expect(typeof parsed.exportedAt).toBe("string");
+    expect(parsed.settings).toBeTruthy();
     await expect(page.locator("#library-message")).toHaveText(
       "JSON 파일을 내려받았어요.",
     );
@@ -277,7 +278,7 @@ test.describe("JSON 내보내기·가져오기", () => {
     await expect(dialog).toBeVisible();
     await expect(page.locator("#confirm-dialog-title")).toHaveText("가져올까요?");
     await expect(page.locator("#confirm-dialog-message")).toHaveText(
-      "문구 1개, 수업 리듬 1개를 가져옵니다. 같은 문구는 덮어쓰고, 같은 ID의 수업 리듬은 바꿔요.",
+      "설정, 문구 1개, 수업 리듬 1개를 가져옵니다. 같은 문구는 덮어쓰고, 같은 ID의 항목은 바꿔요.",
     );
     await dialog.getByRole("button", { name: "가져오기" }).click();
     await expect(dialog).toBeHidden();
@@ -362,7 +363,7 @@ test.describe("JSON 내보내기·가져오기", () => {
       }),
     );
     await expect(message).toHaveText(
-      "지원하지 않는 파일 버전이에요. (v2만 지원)",
+      "지원하지 않는 파일 버전이에요. (v2·v3 지원)",
     );
 
     await upload(
@@ -375,7 +376,7 @@ test.describe("JSON 내보내기·가져오기", () => {
       }),
     );
     await expect(message).toHaveText(
-      "가져올 수 있는 문구나 수업 리듬이 없어요.",
+      "가져올 수 있는 내용이 없어요.",
     );
 
     await upload("huge.json", " ".repeat(256 * 1024 + 10));
@@ -413,7 +414,7 @@ test.describe("JSON 내보내기·가져오기", () => {
     const dialog = page.getByRole("dialog");
     await expect(dialog).toBeVisible();
     await expect(page.locator("#confirm-dialog-message")).toHaveText(
-      "문구 1개를 가져옵니다. 같은 문구는 덮어쓰고, 같은 ID의 수업 리듬은 바꿔요.",
+      "문구 1개를 가져옵니다. 같은 문구는 덮어쓰고, 같은 ID의 항목은 바꿔요.",
     );
     await dialog.getByRole("button", { name: "취소" }).click();
     await expect(dialog).toBeHidden();

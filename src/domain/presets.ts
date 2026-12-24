@@ -1,5 +1,6 @@
 import { numberToKorean } from "./korean-number";
 import type {
+  AnnouncementField,
   AnnouncementOverrides,
   BuiltInPresetId,
   Milestone,
@@ -9,6 +10,14 @@ import type {
 } from "./types";
 
 export const MAX_ANNOUNCEMENT_LENGTH = 60;
+
+export const ALL_ANNOUNCEMENT_FIELDS: readonly AnnouncementField[] = [
+  "start",
+  "min5",
+  "min1",
+  "sec10",
+  "finish",
+];
 
 export const BUILT_IN_PRESETS: readonly TimerPreset[] = [
   {
@@ -123,41 +132,73 @@ export function fillAnnouncement(template: string, minutes: number): string {
 }
 
 /**
- * Resolves every milestone sentence for a session. Custom sessions derive
- * their minute count from plannedMs so a restored or extended timer keeps a
- * consistent label.
+ * Default (un-overridden) template for any announcement field. Used both for
+ * resolving announcements and for deciding whether a stored override differs
+ * from the default.
+ */
+export function getDefaultAnnouncementTemplate(
+  presetId: PresetId,
+  field: AnnouncementField,
+): string {
+  if (presetId === "custom") {
+    switch (field) {
+      case "start":
+        return CUSTOM_ANNOUNCEMENTS.start;
+      case "min5":
+        return CUSTOM_ANNOUNCEMENTS.min5;
+      case "min1":
+        return CUSTOM_ANNOUNCEMENTS.min1;
+      case "sec10":
+        return CUSTOM_ANNOUNCEMENTS.sec10;
+      case "finish":
+        return CUSTOM_ANNOUNCEMENTS.finish;
+    }
+  }
+  const preset = findBuiltInPreset(presetId) ?? (BUILT_IN_PRESETS[0] as TimerPreset);
+  const announcements: PresetAnnouncements = preset.announcements;
+  switch (field) {
+    case "start":
+      return announcements.start;
+    case "min5":
+      return announcements.min5 ?? DEFAULT_MIN5_TEXT;
+    case "min1":
+      return announcements.min1 ?? DEFAULT_MIN1_TEXT;
+    case "sec10":
+      return announcements.sec10 ?? DEFAULT_SEC10_TEXT;
+    case "finish":
+      return announcements.finish;
+  }
+}
+
+/**
+ * Minutes used for `{분}` substitution: built-in presets always use their
+ * configured minutes; custom timers derive it from plannedMs so restored or
+ * extended timers keep a consistent label.
+ */
+export function announcementMinutes(presetId: PresetId, plannedMs: number): number {
+  if (presetId === "custom") {
+    return Math.min(180, Math.max(1, Math.round(plannedMs / 60_000)));
+  }
+  const preset = findBuiltInPreset(presetId) ?? (BUILT_IN_PRESETS[0] as TimerPreset);
+  return preset.minutes;
+}
+
+/**
+ * Resolves every milestone sentence for a session, applying per-field
+ * overrides (start, min5, min1, sec10, finish) for built-in presets and the
+ * shared custom template.
  */
 export function resolveAnnouncements(
   presetId: PresetId,
   plannedMs: number,
   overrides?: AnnouncementOverrides,
 ): ResolvedAnnouncements {
-  const minutes = Math.min(
-    180,
-    Math.max(1, Math.round(plannedMs / 60_000)),
-  );
-
-  if (presetId === "custom") {
-    return {
-      start: fillAnnouncement(CUSTOM_ANNOUNCEMENTS.start, minutes),
-      min5: CUSTOM_ANNOUNCEMENTS.min5,
-      min1: CUSTOM_ANNOUNCEMENTS.min1,
-      sec10: CUSTOM_ANNOUNCEMENTS.sec10,
-      finish: CUSTOM_ANNOUNCEMENTS.finish,
-    };
+  const minutes = announcementMinutes(presetId, plannedMs);
+  const override = overrides?.[presetId];
+  const resolved = {} as ResolvedAnnouncements;
+  for (const field of ALL_ANNOUNCEMENT_FIELDS) {
+    const template = override?.[field] ?? getDefaultAnnouncementTemplate(presetId, field);
+    resolved[field] = fillAnnouncement(template, minutes);
   }
-
-  const preset = findBuiltInPreset(presetId) ?? BUILT_IN_PRESETS[0];
-  if (!preset) throw new Error("No built-in presets are defined.");
-  const announcements: PresetAnnouncements = preset.announcements;
-  const override = preset.id === "custom" ? undefined : overrides?.[preset.id];
-  const startTemplate = override?.start ?? announcements.start;
-  const finishTemplate = override?.finish ?? announcements.finish;
-  return {
-    start: fillAnnouncement(startTemplate, preset.minutes),
-    min5: announcements.min5 ?? DEFAULT_MIN5_TEXT,
-    min1: announcements.min1 ?? DEFAULT_MIN1_TEXT,
-    sec10: announcements.sec10 ?? DEFAULT_SEC10_TEXT,
-    finish: fillAnnouncement(finishTemplate, preset.minutes),
-  };
+  return resolved;
 }

@@ -1341,7 +1341,7 @@ kbd {
 
 .timer-controls {
   display: grid;
-  grid-template-columns: minmax(0, 1.4fr) minmax(0, 1fr) minmax(0, 1fr);
+  grid-template-columns: minmax(0, 1.5fr) repeat(4, minmax(0, 1fr));
   gap: 10px;
 }
 
@@ -3439,5 +3439,414 @@ html.reduce-motion .caption-host {
   .update-notice__actions {
     width: 100%;
     justify-content: flex-end;
+  }
+}
+
+
+/* ==========================================================================
+   v3 additions: adjustments, summary, lock, large display, settings editors
+   ========================================================================== */
+
+.timer-topline__actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.lock-btn {
+  flex: 0 0 auto;
+}
+
+.sequence-total {
+  margin: 8px 0 0;
+  color: var(--ink);
+  font-size: 0.875rem;
+  font-weight: 700;
+  line-height: 1.45;
+  font-variant-numeric: tabular-nums;
+  word-break: keep-all;
+}
+
+/* Completion summary */
+
+.finish-summary {
+  padding: 14px 16px;
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-left: 4px solid var(--accent);
+}
+
+.finish-summary__title {
+  margin: 0 0 8px;
+  font-size: 0.9375rem;
+  font-weight: 800;
+  letter-spacing: -0.02em;
+}
+
+.finish-summary__list {
+  display: flex;
+  flex-direction: column;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.finish-summary__row {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 4px 12px;
+  padding: 6px 0;
+  border-bottom: 1px solid var(--line);
+}
+
+.finish-summary__row:last-child {
+  border-bottom: 0;
+}
+
+.finish-summary__name {
+  font-size: 0.875rem;
+  font-weight: 700;
+  word-break: keep-all;
+}
+
+.finish-summary__meta {
+  color: var(--muted);
+  font-size: 0.8125rem;
+  font-weight: 600;
+}
+
+.finish-summary__total {
+  margin: 8px 0 0;
+  font-size: 0.875rem;
+  font-weight: 800;
+  font-variant-numeric: tabular-nums;
+  word-break: keep-all;
+}
+
+/* Screen lock (kiosk) */
+
+.lock-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 30;
+  display: flex;
+  align-items: flex-end;
+  justify-content: center;
+  padding: 16px var(--page-pad) calc(var(--caption-space) + 14px);
+}
+
+.lock-overlay__panel {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 12px 16px;
+  width: min(680px, 100%);
+  padding: 16px 18px;
+  background: var(--ink);
+  color: var(--paper);
+  border-left: 5px solid var(--accent);
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.28);
+}
+
+.lock-overlay__icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: 0 0 auto;
+  width: 40px;
+  height: 40px;
+  background: var(--accent);
+  color: var(--on-accent);
+}
+
+.lock-overlay__icon .icon {
+  width: 22px;
+  height: 22px;
+}
+
+.lock-overlay__copy {
+  flex: 1 1 200px;
+  min-width: 0;
+}
+
+.lock-overlay__title {
+  margin: 0;
+  font-size: 1.0625rem;
+  font-weight: 800;
+  letter-spacing: -0.02em;
+}
+
+.lock-overlay__desc {
+  margin: 4px 0 0;
+  font-size: 0.8125rem;
+  font-weight: 600;
+  line-height: 1.45;
+  word-break: keep-all;
+  opacity: 0.92;
+}
+
+.lock-unlock-btn {
+  position: relative;
+  flex: 0 0 auto;
+  min-height: 56px;
+  overflow: hidden;
+  touch-action: none;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.lock-unlock-btn__progress {
+  position: absolute;
+  left: 0;
+  bottom: 0;
+  width: 100%;
+  height: 5px;
+  background: currentColor;
+  transform: scaleX(0);
+  transform-origin: left center;
+  transition-property: transform;
+  transition-timing-function: linear;
+}
+
+/* Large display option */
+
+.display-large .timer-time {
+  font-size: clamp(6.5rem, 33vmin, 23rem);
+}
+
+.display-large .timer-time.is-long {
+  font-size: clamp(4rem, 25vmin, 18rem);
+}
+
+.display-large .caption-host__text {
+  font-size: clamp(1.2rem, 2vw, 1.55rem);
+}
+
+.display-large .finish-headline h2 {
+  font-size: clamp(1.9rem, 3.9vw, 3.25rem);
+}
+
+.display-large .ledger-row dd {
+  font-size: clamp(1.25rem, 2vw, 1.75rem);
+}
+
+/* Sequence editor drag handle + repeat field */
+
+.seq-step__handle {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: 0 0 auto;
+  color: var(--muted);
+  cursor: grab;
+}
+
+.seq-step__handle .icon {
+  width: 18px;
+  height: 18px;
+}
+
+.seq-step[draggable="true"] {
+  cursor: grab;
+}
+
+.seq-step.is-dragging {
+  opacity: 0.45;
+}
+
+.seq-step.is-drag-over {
+  outline: 2px dashed var(--accent-text);
+  outline-offset: 2px;
+}
+
+.seq-add__row .seq-add__repeat {
+  flex: 0 0 92px;
+}
+
+.seq-add__repeat .seq-input--number {
+  max-width: 100%;
+}
+
+/* Settings: preset manager, milestones, share link */
+
+.settings-subtitle {
+  margin: 0;
+  font-size: 1rem;
+  font-weight: 800;
+  letter-spacing: -0.02em;
+}
+
+.preset-manager {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  margin-top: 4px;
+  padding-top: 14px;
+  border-top: 1px solid var(--line);
+}
+
+.preset-manager__head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+}
+
+.preset-manager__count {
+  margin: 0;
+  color: var(--muted);
+  font-size: 0.8125rem;
+  font-weight: 700;
+}
+
+.preset-manager__list,
+.milestone-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.preset-row,
+.milestone-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 12px;
+  background: var(--panel);
+  border: 1px solid var(--line);
+}
+
+.preset-row__copy,
+.milestone-row__copy {
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.preset-row__label {
+  font-size: 0.9375rem;
+  font-weight: 700;
+  word-break: keep-all;
+}
+
+.preset-row__meta {
+  color: var(--muted);
+  font-size: 0.8125rem;
+}
+
+.preset-row__actions {
+  display: flex;
+  flex: 0 0 auto;
+  align-items: center;
+  gap: 4px;
+}
+
+.milestone-block {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  margin-top: 4px;
+  padding-top: 14px;
+  border-top: 1px solid var(--line);
+}
+
+.milestone-row__offset {
+  color: var(--accent-text);
+  font-size: 0.9375rem;
+  font-weight: 800;
+}
+
+.milestone-row__text {
+  color: var(--ink);
+  font-size: 0.875rem;
+  line-height: 1.45;
+  word-break: keep-all;
+}
+
+.milestone-add-row {
+  display: flex;
+  align-items: flex-end;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+
+.milestone-add-row .seq-field {
+  flex: 0 0 auto;
+}
+
+.milestone-add-row .seq-input--number {
+  max-width: 96px;
+}
+
+.milestone-add-row .milestone-add-row__text {
+  flex: 1 1 220px;
+  min-width: 0;
+}
+
+.share-link-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 10px;
+}
+
+.share-link-row .seq-input {
+  flex: 1 1 240px;
+  min-width: 0;
+}
+
+/* Preset editor dialog reuses the sequence editor layout classes */
+
+.preset-editor__panel {
+  width: min(560px, calc(100vw - 32px));
+  max-height: min(90svh, 640px);
+  padding: 0;
+  overflow: hidden;
+}
+
+@media (max-width: 600px) {
+  .timer-topline__actions {
+    width: 100%;
+  }
+
+  .display-large .timer-time {
+    font-size: clamp(5rem, 30vmin, 10rem);
+  }
+
+  .display-large .timer-time.is-long {
+    font-size: clamp(3.25rem, 22vmin, 8rem);
+  }
+
+  .lock-overlay {
+    padding-bottom: calc(var(--caption-space) + 10px);
+  }
+
+  .lock-overlay__panel {
+    flex-direction: column;
+    align-items: stretch;
+  }
+
+  .lock-unlock-btn {
+    width: 100%;
+  }
+
+  .preset-editor__panel {
+    width: calc(100vw - 24px);
+    max-height: calc(100svh - 24px);
+  }
+
+  .preset-row,
+  .milestone-row {
+    flex-wrap: wrap;
   }
 }

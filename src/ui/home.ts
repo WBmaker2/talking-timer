@@ -18,6 +18,7 @@ import type {
   RecentPreset,
   SequenceTemplate,
   TimerPreset,
+  UserPreset,
 } from "../domain/types";
 import {
   RECENT_DISPLAY_LIMIT,
@@ -61,6 +62,35 @@ function presetTileMarkup(preset: TimerPreset, index: number): string {
   );
 }
 
+function userPresetTileMarkup(preset: UserPreset, index: number): string {
+  const clock = formatRemaining(preset.minutes * MINUTE_MS);
+  const kindLabel = preset.kind === "break" ? "휴식" : "집중";
+  return (
+    `<button type="button" class="preset-tile preset-tile--user" data-preset-tile="${escapeHtml(preset.id)}" data-user-preset-id="${escapeHtml(preset.id)}">` +
+    `<span class="tile-top"><span class="tile-index">${String(index + 1).padStart(2, "0")}</span>` +
+    `<span class="tile-purpose">내 프리셋 · ${kindLabel}</span></span>` +
+    `<span class="tile-time">${clock}</span>` +
+    `<span class="tile-bottom"><span class="tile-label">${escapeHtml(preset.label)}</span>` +
+    `<span class="tile-arrow" aria-hidden="true">${icon("arrowRight")}</span></span>` +
+    `<span class="sr-only">시작</span>` +
+    `</button>`
+  );
+}
+
+function customTileMarkup(index: number, minutes: number): string {
+  return (
+    `<form class="preset-tile preset-tile--custom" id="custom-form" novalidate>` +
+    `<div class="tile-top"><span class="tile-index">${String(index + 1).padStart(2, "0")}</span><span class="tile-purpose">${CUSTOM_PRESET_PURPOSE}</span></div>` +
+    `<label class="custom-label" for="custom-minutes">사용자 지정 시간 <span class="custom-range" id="custom-range">1~180분</span></label>` +
+    `<div class="custom-row">` +
+    `<span class="custom-field"><input id="custom-minutes" name="custom-minutes" type="number" inputmode="numeric" min="1" max="180" step="1" autocomplete="off" value="${minutes}" aria-describedby="custom-range custom-error" /><span class="custom-unit" aria-hidden="true">분</span></span>` +
+    `<button type="submit" class="custom-submit">${icon("play")}<span>시작</span></button>` +
+    `</div>` +
+    `<p class="field-error" id="custom-error" role="alert" hidden></p>` +
+    `</form>`
+  );
+}
+
 export class HomeView {
   private readonly abort = new AbortController();
   private readonly unsubscribers: Array<() => void> = [];
@@ -68,9 +98,9 @@ export class HomeView {
   private readonly voiceStateEl: HTMLElement;
   private readonly focusStateEl: HTMLElement;
   private readonly spaceHintEl: HTMLElement;
-  private readonly customForm: HTMLFormElement;
-  private readonly customInput: HTMLInputElement;
-  private readonly customError: HTMLElement;
+  private readonly presetGrid: HTMLElement;
+  private customInput: HTMLInputElement | null = null;
+  private customError: HTMLElement | null = null;
   private readonly timerPanel: HTMLElement;
   private readonly sequencesPanel: HTMLElement;
   private readonly boardTitleEl: HTMLElement;
@@ -81,6 +111,8 @@ export class HomeView {
 
   private sequencesSignature = "";
   private sequencesRendered = false;
+  private presetsSignature = "";
+  private recentSignature = "";
 
   constructor(
     private readonly app: TalkingTimerApp,
@@ -93,9 +125,7 @@ export class HomeView {
     this.voiceStateEl = this.query("#home-voice-state");
     this.focusStateEl = this.query("#home-focus-state");
     this.spaceHintEl = this.query("#home-space-hint");
-    this.customForm = this.query<HTMLFormElement>("#custom-form");
-    this.customInput = this.query<HTMLInputElement>("#custom-minutes");
-    this.customError = this.query("#custom-error");
+    this.presetGrid = this.query("#preset-grid");
     this.timerPanel = this.query("#timer-panel");
     this.sequencesPanel = this.query("#sequences-panel");
     this.boardTitleEl = this.query("#presets-title");
@@ -104,6 +134,7 @@ export class HomeView {
     this.modeTimerButton = this.query<HTMLButtonElement>("#board-mode-timer");
     this.modeSequencesButton = this.query<HTMLButtonElement>("#board-mode-sequences");
 
+    this.renderPresets();
     this.renderRecent();
     this.renderSequencesPanel();
     this.setBoardMode("timer");
@@ -114,6 +145,8 @@ export class HomeView {
       this.app.on("state", () => {
         this.syncStatus();
         this.syncSequencesPanel();
+        this.syncPresets();
+        this.syncRecent();
       }),
       this.app.on("voice", () => this.syncStatus()),
     );
@@ -150,9 +183,6 @@ export class HomeView {
   }
 
   private template(): string {
-    const tiles = BUILT_IN_PRESETS.map((preset, index) =>
-      presetTileMarkup(preset, index),
-    ).join("");
     const quickLabel = this.quickStartLabel();
 
     return (
@@ -200,18 +230,7 @@ export class HomeView {
       `</div>` +
       `</div>` +
       `<div id="timer-panel">` +
-      `<div class="preset-grid">` +
-      tiles +
-      `<form class="preset-tile preset-tile--custom" id="custom-form" novalidate>` +
-      `<div class="tile-top"><span class="tile-index">06</span><span class="tile-purpose">${CUSTOM_PRESET_PURPOSE}</span></div>` +
-      `<label class="custom-label" for="custom-minutes">사용자 지정 시간 <span class="custom-range" id="custom-range">1~180분</span></label>` +
-      `<div class="custom-row">` +
-      `<span class="custom-field"><input id="custom-minutes" name="custom-minutes" type="number" inputmode="numeric" min="1" max="180" step="1" autocomplete="off" value="${this.app.settings.customMinutes}" aria-describedby="custom-range custom-error" /><span class="custom-unit" aria-hidden="true">분</span></span>` +
-      `<button type="submit" class="custom-submit">${icon("play")}<span>시작</span></button>` +
-      `</div>` +
-      `<p class="field-error" id="custom-error" role="alert" hidden></p>` +
-      `</form>` +
-      `</div>` +
+      `<div class="preset-grid" id="preset-grid"></div>` +
       `</div>` +
       `<div id="sequences-panel" hidden></div>` +
       `</section>` +
@@ -256,6 +275,12 @@ export class HomeView {
       "click",
       (event) => {
         const target = event.target as Element | null;
+        const userButton = target?.closest<HTMLButtonElement>("[data-user-preset-id]");
+        if (userButton) {
+          const userId = userButton.dataset.userPresetId;
+          if (userId) this.app.startUserPreset(userId);
+          return;
+        }
         const button = target?.closest<HTMLButtonElement>("[data-preset-id]");
         if (!button) return;
         const id = button.dataset.presetId;
@@ -273,43 +298,16 @@ export class HomeView {
         const presetId = button.dataset.recentPreset;
         const minutes = Number(button.dataset.recentMinutes);
         if (!isPresetId(presetId)) return;
+        const userPresetId = button.dataset.recentUser || undefined;
+        const label = button.dataset.recentLabel || undefined;
         const entry: RecentPreset = {
           presetId,
           minutes,
           usedAt: Date.now(),
+          ...(userPresetId ? { userPresetId } : {}),
+          ...(label ? { label } : {}),
         };
         this.app.startRecent(entry);
-      },
-      { signal },
-    );
-
-    this.customForm.addEventListener(
-      "submit",
-      (event) => {
-        event.preventDefault();
-        const raw = this.customInput.value.trim();
-        const minutes = Number(raw);
-        const valid =
-          raw !== "" &&
-          Number.isInteger(minutes) &&
-          minutes >= 1 &&
-          minutes <= 180;
-
-        if (!valid) {
-          this.showCustomError();
-          this.customInput.focus();
-          return;
-        }
-        this.clearCustomError();
-        this.app.startCustom(minutes);
-      },
-      { signal },
-    );
-
-    this.customInput.addEventListener(
-      "input",
-      () => {
-        if (!this.customError.hidden) this.clearCustomError();
       },
       { signal },
     );
@@ -468,16 +466,87 @@ export class HomeView {
       ?.focus();
   }
 
+  private renderPresets(): void {
+    const builtInTiles = BUILT_IN_PRESETS.map((preset, index) =>
+      presetTileMarkup(preset, index),
+    ).join("");
+    const userTiles = this.app.userPresets
+      .map((preset, index) =>
+        userPresetTileMarkup(preset, BUILT_IN_PRESETS.length + index),
+      )
+      .join("");
+    const customIndex = BUILT_IN_PRESETS.length + this.app.userPresets.length;
+    this.presetGrid.innerHTML =
+      builtInTiles +
+      userTiles +
+      customTileMarkup(customIndex, this.app.settings.customMinutes);
+    this.presetsSignature = JSON.stringify(this.app.userPresets);
+    this.bindCustomForm();
+  }
+
+  private syncPresets(): void {
+    const signature = JSON.stringify(this.app.userPresets);
+    if (signature !== this.presetsSignature) {
+      this.renderPresets();
+    } else if (
+      this.customInput &&
+      document.activeElement !== this.customInput &&
+      this.customInput.value !== String(this.app.settings.customMinutes)
+    ) {
+      this.customInput.value = String(this.app.settings.customMinutes);
+    }
+  }
+
+  private bindCustomForm(): void {
+    const form = this.presetGrid.querySelector<HTMLFormElement>("#custom-form");
+    const input = this.presetGrid.querySelector<HTMLInputElement>("#custom-minutes");
+    const error = this.presetGrid.querySelector<HTMLElement>("#custom-error");
+    if (!form || !input || !error) return;
+    this.customInput = input;
+    this.customError = error;
+
+    form.addEventListener("submit", (event) => {
+      event.preventDefault();
+      const raw = input.value.trim();
+      const minutes = Number(raw);
+      const valid =
+        raw !== "" &&
+        Number.isInteger(minutes) &&
+        minutes >= 1 &&
+        minutes <= 180;
+
+      if (!valid) {
+        this.showCustomError();
+        input.focus();
+        return;
+      }
+      this.clearCustomError();
+      this.app.startCustom(minutes);
+    });
+
+    input.addEventListener("input", () => {
+      if (!error.hidden) this.clearCustomError();
+    });
+  }
+
   private showCustomError(): void {
+    if (!this.customError || !this.customInput) return;
     this.customError.textContent = "1에서 180 사이의 정수를 입력해 주세요.";
     this.customError.hidden = false;
     this.customInput.setAttribute("aria-invalid", "true");
   }
 
   private clearCustomError(): void {
+    if (!this.customError || !this.customInput) return;
     this.customError.hidden = true;
     this.customError.textContent = "";
     this.customInput.removeAttribute("aria-invalid");
+  }
+
+  private syncRecent(): void {
+    const signature = JSON.stringify(this.app.recent);
+    if (signature === this.recentSignature) return;
+    this.renderRecent();
   }
 
   private quickStartLabel(): string {
@@ -486,6 +555,7 @@ export class HomeView {
   }
 
   private renderRecent(): void {
+    this.recentSignature = JSON.stringify(this.app.recent);
     const entries = this.app.recent.slice(0, RECENT_DISPLAY_LIMIT);
     if (entries.length === 0) {
       this.recentEl.innerHTML =
@@ -498,8 +568,14 @@ export class HomeView {
       entries
         .map((entry) => {
           const label = recentLabel(entry);
+          const userAttrs = entry.userPresetId
+            ? ` data-recent-user="${escapeHtml(entry.userPresetId)}"`
+            : "";
+          const labelAttr = entry.label
+            ? ` data-recent-label="${escapeHtml(entry.label)}"`
+            : "";
           return (
-            `<li><button type="button" class="recent-chip" data-recent-preset="${entry.presetId}" data-recent-minutes="${entry.minutes}" ` +
+            `<li><button type="button" class="recent-chip" data-recent-preset="${entry.presetId}" data-recent-minutes="${entry.minutes}"${userAttrs}${labelAttr} ` +
             `aria-label="최근 사용: ${escapeHtml(label)} 시작">${escapeHtml(label)}</button></li>`
           );
         })

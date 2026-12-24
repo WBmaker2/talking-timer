@@ -5,6 +5,9 @@ export type NoiseType = Exclude<FocusSound, "none">;
 export const FOCUS_FADE_SECONDS = 0.3;
 export const FOCUS_BUFFER_SECONDS = 2;
 export const PREVIEW_FOCUS_DURATION_MS = 4000;
+/** Focus bed gain multiplier while an announcement is being spoken. */
+export const FOCUS_DUCK_FACTOR = 0.3;
+export const DEFAULT_CHIME_VOLUME = 70;
 
 type AudioContextConstructor = typeof AudioContext;
 
@@ -130,6 +133,23 @@ export function focusGainFor(type: NoiseType, volumePercent: number): number {
   return curve * ceilings[type];
 }
 
+/**
+ * Chime master gain for a 0–100 volume. 70% maps to 0.322 (the v1/v2 fixed
+ * chime gain was 0.32), so default loudness stays the same.
+ */
+export function chimeGainFor(volumePercent: number): number {
+  return 0.46 * (clampVolume(volumePercent) / 100);
+}
+
+/** Focus bed gain at a given volume, lowered while an announcement plays. */
+export function focusGainWithDuck(
+  type: NoiseType,
+  volumePercent: number,
+  ducked: boolean,
+): number {
+  return focusGainFor(type, volumePercent) * (ducked ? FOCUS_DUCK_FACTOR : 1);
+}
+
 export class AudioEngine {
   private ctx: AudioContext | null = null;
   private chimeGain: GainNode | null = null;
@@ -138,6 +158,8 @@ export class AudioEngine {
   private previewTimer: ReturnType<typeof setTimeout> | null = null;
   private buffers = new Map<string, AudioBuffer>();
   private volume = 40;
+  private chimeVolume = DEFAULT_CHIME_VOLUME;
+  private ducked = false;
 
   isSupported(): boolean {
     return getAudioContextConstructor() !== null;
@@ -145,6 +167,57 @@ export class AudioEngine {
 
   getFocusType(): NoiseType | null {
     return this.layer?.type ?? null;
+  }
+
+  isFocusActive(): boolean {
+    return this.layer !== null;
+  }
+
+  getChimeVolume(): number {
+    return this.chimeVolume;
+  }
+
+  /** Sets the chime master volume (0–100). Takes effect immediately. */
+  setChimeVolume(volumePercent: number): void {
+    this.chimeVolume = clampVolume(volumePercent);
+    if (this.chimeGain) {
+      try {
+        this.chimeGain.gain.value = chimeGainFor(this.chimeVolume);
+      } catch {
+        // Ignore gain automation failures.
+      }
+    }
+  }
+
+  /**
+   * Lowers (or restores) the live focus bed while an announcement speaks so
+   * the voice stays intelligible over the noise.
+   */
+  duckFocus(ducked: boolean): void {
+    if (this.ducked === ducked) return;
+    this.ducked = ducked;
+    const layer = this.layer;
+    const ctx = this.ctx;
+    if (!layer || !ctx) return;
+    this.rampFocusGain(layer, ducked ? 0.15 : FOCUS_FADE_SECONDS);
+  }
+
+  private rampFocusGain(layer: FocusLayer, seconds: number): void {
+    const ctx = this.ctx;
+    if (!ctx) return;
+    const target = focusGainWithDuck(layer.type, this.volume, this.ducked);
+    const now = ctx.currentTime;
+    try {
+      const param = layer.gain.gain;
+      if (typeof param.cancelAndHoldAtTime === "function") {
+        param.cancelAndHoldAtTime(now);
+      } else {
+        param.cancelScheduledValues(now);
+      }
+      param.linearRampToValueAtTime(target, now + seconds);
+    } catch {
+      // Ignore automation errors.
+    }
   }
 
   getContextState(): AudioContextState | "uninitialized" | "unsupported" {
@@ -160,7 +233,7 @@ export class AudioEngine {
       const ctx = new Ctor();
       this.ctx = ctx;
       const chimeGain = ctx.createGain();
-      chimeGain.gain.value = 0.32;
+      chimeGain.gain.value = chimeGainFor(this.chimeVolume);
       chimeGain.connect(ctx.destination);
       this.chimeGain = chimeGain;
       return ctx;
@@ -218,7 +291,7 @@ export class AudioEngine {
       source.loop = true;
 
       const gain = ctx.createGain();
-      const target = focusGainFor(type, volumePercent);
+      const target = focusGainWithDuck(type, volumePercent, this.ducked);
       gain.gain.setValueAtTime(0.0001, now);
       gain.gain.linearRampToValueAtTime(target, now + FOCUS_FADE_SECONDS);
 
@@ -274,6 +347,7 @@ export class AudioEngine {
 
     // Switching colours fades the old bed out while the new one fades in.
     this.stopFocus(true);
+    this.ducked = false;
 
     const layer = this.createFocusLayer(type, this.volume);
     if (layer) this.layer = layer;
@@ -315,6 +389,7 @@ export class AudioEngine {
   }
 
   stopFocus(fade = true): void {
+    this.ducked = false;
     const layer = this.layer;
     if (!layer) return;
     this.layer = null;
@@ -368,21 +443,8 @@ export class AudioEngine {
   setFocusVolume(volumePercent: number): void {
     this.volume = clampVolume(volumePercent);
     const layer = this.layer;
-    const ctx = this.ctx;
-    if (!layer || !ctx) return;
-    const target = focusGainFor(layer.type, this.volume);
-    const now = ctx.currentTime;
-    try {
-      const param = layer.gain.gain;
-      if (typeof param.cancelAndHoldAtTime === "function") {
-        param.cancelAndHoldAtTime(now);
-      } else {
-        param.cancelScheduledValues(now);
-      }
-      param.linearRampToValueAtTime(target, now + 0.08);
-    } catch {
-      // Ignore automation errors.
-    }
+    if (!layer || !this.ctx) return;
+    this.rampFocusGain(layer, 0.08);
   }
 
   /**

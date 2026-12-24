@@ -1,6 +1,9 @@
 import type { ConfirmDialog } from "./confirm-dialog";
 import type { TalkingTimerApp } from "../app/store";
-import { requestTimerReset } from "./timer-view";
+import {
+  requestSequencePreviousStep,
+  requestTimerReset,
+} from "./timer-view";
 
 const EDITABLE_SELECTOR =
   'input, textarea, select, [contenteditable="true"], [contenteditable=""]';
@@ -43,7 +46,8 @@ export function focusNextPreset(step = 1): void {
  * - Space: quick start / pause / resume / restart / start next sequence step
  * - T: announce remaining time once (timer)
  * - R: reset (with confirmation while running or waiting between steps)
- * - +: add one minute
+ * - +: add one minute, -: subtract one minute
+ * - ]: skip the current rhythm step, [: go back to the previous step
  * - N: focus the next preset tile on Home (timer panel)
  * - F: toggle fullscreen
  * - M: toggle mute (exam mode shows an explanation toast)
@@ -65,6 +69,7 @@ export function installShortcuts(
       return;
     }
     if (hasOpenDialog()) return;
+    if (app.screenLocked) return;
     if (matchesSelector(event.target, EDITABLE_SELECTOR)) return;
 
     const code = event.code;
@@ -128,6 +133,26 @@ export function installShortcuts(
     if (key === "+" || key === "=" || code === "NumpadAdd" || code === "Equal") {
       event.preventDefault();
       if (!event.repeat) app.addMinute();
+      return;
+    }
+
+    if (key === "-" || key === "_" || code === "NumpadSubtract" || code === "Minus") {
+      event.preventDefault();
+      if (!event.repeat) app.subtractMinute();
+      return;
+    }
+
+    if (code === "BracketRight") {
+      event.preventDefault();
+      if (!event.repeat && app.active?.sequence) app.skipSequenceStep();
+      return;
+    }
+
+    if (code === "BracketLeft") {
+      event.preventDefault();
+      if (!event.repeat && app.active?.sequence) {
+        void requestSequencePreviousStep(app, actions.confirmDialog);
+      }
       return;
     }
 

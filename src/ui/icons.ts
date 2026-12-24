@@ -31,7 +31,11 @@ export type IconName =
   | "arrowDown"
   | "skip"
   | "install"
-  | "copy";
+  | "copy"
+  | "lock"
+  | "link"
+  | "bell"
+  | "grip";
 
 const ICON_PATHS: Record<IconName, string> = {
   settings:
@@ -77,6 +81,10 @@ const ICON_PATHS: Record<IconName, string> = {
   skip: '<path d="M6 5l9 7-9 7z" fill="currentColor" stroke="none"/><path d="M18 5v14"/>',
   install: '<rect x="6" y="3" width="12" height="18"/><path d="M12 7v6M9.5 10.5L12 13l2.5-2.5M10 18h4"/>',
   copy: '<rect x="8" y="8" width="12" height="12"/><path d="M16 8V4H4v12h4"/>',
+  lock: '<rect x="5" y="11" width="14" height="9"/><path d="M8 11V8a4 4 0 0 1 8 0v3"/><path d="M12 15v2"/>',
+  link: '<path d="M10 14a4 4 0 0 0 5.7 0l3-3A4 4 0 0 0 13 5l-1 1"/><path d="M14 10a4 4 0 0 0-5.7 0l-3 3A4 4 0 0 0 11 19l1-1"/>',
+  bell: '<path d="M6 17h12l-1.5-2.5V10a4.5 4.5 0 0 0-9 0v4.5z"/><path d="M10 20h4"/>',
+  grip: '<circle cx="9" cy="7" r="1.2" fill="currentColor" stroke="none"/><circle cx="15" cy="7" r="1.2" fill="currentColor" stroke="none"/><circle cx="9" cy="12" r="1.2" fill="currentColor" stroke="none"/><circle cx="15" cy="12" r="1.2" fill="currentColor" stroke="none"/><circle cx="9" cy="17" r="1.2" fill="currentColor" stroke="none"/><circle cx="15" cy="17" r="1.2" fill="currentColor" stroke="none"/>',
 };
 
 /** Inline SVG icon. Always decorative: the adjacent text supplies the name. */

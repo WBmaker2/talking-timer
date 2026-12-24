@@ -6,54 +6,80 @@ import {
   resolveAnnouncements,
 } from "../domain/presets";
 import {
+  MAX_EXTRA_MILESTONES,
+  createMilestoneId,
+  sanitizeExtraMilestone,
+  sanitizeExtraMilestones,
+} from "../domain/milestones";
+import {
+  MAX_USER_PRESETS,
+  sanitizeUserPreset,
+  sanitizeUserPresets,
+} from "../domain/user-presets";
+import {
   MAX_USER_SEQUENCES,
-  SEQUENCE_TRANSITION_MS,
+  appendStepRecord,
+  buildStepRecord,
   findBuiltInSequence,
+  getNextOccurrence,
   getNextSequenceStep,
+  getPreviousOccurrence,
   getSequenceTemplate,
   hasNextSequenceStep,
   isSequenceInterstitial,
+  occurrenceOrdinal,
   sanitizeUserSequenceTemplate,
   sanitizeUserSequences,
   startSequence as createSequenceSession,
   startSequenceStep,
   startSequenceWithSteps,
+  truncateCompletedSteps,
 } from "../domain/sequences";
 import { formatRemainingForSpeech } from "../domain/time-speech";
 import {
   MAX_MINUTES,
   MINUTE_MS,
-  addOneMinute,
+  addMinutes as addTimerMinutes,
   dueAnnouncements,
+  extendAfterFinish,
   formatRemaining,
   normalizeMinutes,
   pauseTimer,
   remainingMs,
   resumeTimer,
   startTimer,
+  subtractMinute as subtractTimerMinute,
 } from "../domain/timer";
 import {
   cloneAnnouncementOverrides,
+  encodeShareCode,
   libraryFilename,
   mergeAnnouncementOverrides,
   parseLibraryJson,
+  parseShareCode,
   sanitizeAnnouncementOverrides,
   serializeLibraryExport,
   type LibraryImportResult,
   type LibraryImportSuccess,
 } from "../domain/library";
-import { MAX_ANNOUNCEMENT_LENGTH } from "../domain/presets";
+import {
+  MAX_ANNOUNCEMENT_LENGTH,
+  getDefaultAnnouncementTemplate,
+} from "../domain/presets";
 import type {
   ActiveTimer,
   AnnouncementField,
   AnnouncementOverrides,
   BuiltInPresetId,
   CustomPreset,
+  ExtraMilestone,
+  PresetId,
   RecentPreset,
   SequenceTemplate,
   Settings,
   Theme,
   TimerPreset,
+  UserPreset,
 } from "../domain/types";
 import {
   enterFullscreen,
@@ -69,18 +95,24 @@ import {
 } from "../platform/wake-lock";
 import {
   loadAnnouncementOverrides,
+  loadExtraMilestones,
+  loadUserPresets,
   loadUserSequences,
   saveAnnouncementOverrides,
+  saveExtraMilestones,
+  saveUserPresets,
   saveUserSequences,
 } from "../storage/library";
 import {
   DEFAULT_SETTINGS,
+  STORAGE_KEYS,
   addRecent,
   clearActive,
   loadActiveForBoot,
   loadRecent,
   loadSettings,
   migrateV1Storage,
+  restoreActive,
   saveActive,
   saveRecent,
   saveSettings,
@@ -100,7 +132,10 @@ export interface AppSnapshot {
   recent: RecentPreset[];
   announcements: AnnouncementOverrides;
   userSequences: SequenceTemplate[];
+  userPresets: UserPreset[];
+  extraMilestones: ExtraMilestone[];
   muted: boolean;
+  screenLocked: boolean;
   voiceStatus: VoiceStatus;
   fullscreenSupported: boolean;
   fullscreenActive: boolean;
@@ -132,6 +167,17 @@ const TICK_INTERVAL_MS = 250;
 export const SPEECH_PREVIEW_TEXT =
   "음성 안내 미리 듣기입니다. 3분 발표를 시작합니다. 1분 남았습니다.";
 
+function createTabId(): string {
+  try {
+    if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
+      return `tab-${crypto.randomUUID().slice(0, 8)}`;
+    }
+  } catch {
+    // Fall through to the random fallback.
+  }
+  return `tab-${Math.random().toString(36).slice(2, 10)}`;
+}
+
 export function parseRoute(hash: string): Route {
   const cleaned = hash
     .replace(/^#\/?/, "")
@@ -144,21 +190,25 @@ export function parseRoute(hash: string): Route {
 /**
  * Central application store: owns timer and sequence state, storage
  * persistence, tick scheduling, and browser services (speech, Web Audio,
- * wake lock, fullscreen, install prompt). Views subscribe to events and never
- * mutate state directly.
+ * wake lock, fullscreen, install prompt, notifications, multi-tab sync).
+ * Views subscribe to events and never mutate state directly.
  */
 export class TalkingTimerApp {
   readonly engine = new AudioEngine();
   readonly speech = new SpeechService();
   readonly install = new InstallManager();
   private readonly wakeLock = new WakeLockManager();
+  private readonly tabId = createTabId();
 
   settings: Settings;
   active: ActiveTimer | null;
   recent: RecentPreset[];
   announcements: AnnouncementOverrides;
   userSequences: SequenceTemplate[];
+  userPresets: UserPreset[];
+  extraMilestones: ExtraMilestone[];
   muted = false;
+  screenLocked = false;
   route: Route;
   voiceStatus: VoiceStatus;
   fullscreenSupported: boolean;
@@ -180,6 +230,7 @@ export class TalkingTimerApp {
   private wakeLockToastShown = false;
   private speechPreviewActive = false;
   private mediaQuery: MediaQueryList | null = null;
+  private darkQuery: MediaQueryList | null = null;
 
   constructor() {
     const now = Date.now();
@@ -188,13 +239,22 @@ export class TalkingTimerApp {
     this.recent = loadRecent();
     this.announcements = loadAnnouncementOverrides();
     this.userSequences = loadUserSequences();
+    this.userPresets = loadUserPresets();
+    this.extraMilestones = loadExtraMilestones();
     this.active = loadActiveForBoot(now);
+    // A freshly loaded page takes ownership of a restored session so a reload
+    // continues to drive audio and state (and demotes any older live tab).
+    if (this.active && this.active.owner !== this.tabId) {
+      this.active = { ...this.active, owner: this.tabId };
+      saveActive(this.active);
+    }
     this.voiceStatus = this.speech.getStatus();
     this.fullscreenSupported = isFullscreenSupported();
     this.fullscreenActive = this.fullscreenSupported && isFullscreenActive();
     this.wakeLockSupported = isWakeLockSupported();
     this.canInstall = this.install.canInstall();
     this.isStandalone = this.install.isStandalone();
+    this.engine.setChimeVolume(this.settings.chimeVolume);
 
     const requested = parseRoute(window.location.hash);
     this.route = this.resolveRoute(requested, this.active);
@@ -215,6 +275,12 @@ export class TalkingTimerApp {
       "serviceWorker" in navigator &&
       import.meta.env.PROD
     );
+  }
+
+  /** True when another tab owns the active timer (this tab only mirrors it). */
+  get isFollower(): boolean {
+    const owner = this.active?.owner;
+    return Boolean(owner && owner !== this.tabId);
   }
 
   /* ---------------------------------------------------------------------- */
@@ -250,7 +316,10 @@ export class TalkingTimerApp {
       recent: this.recent,
       announcements: this.announcements,
       userSequences: this.userSequences,
+      userPresets: this.userPresets,
+      extraMilestones: this.extraMilestones,
       muted: this.muted,
+      screenLocked: this.screenLocked,
       voiceStatus: this.voiceStatus,
       fullscreenSupported: this.fullscreenSupported,
       fullscreenActive: this.fullscreenActive,
@@ -274,31 +343,55 @@ export class TalkingTimerApp {
     return this.mediaQuery?.matches ?? false;
   }
 
+  /** Theme actually applied: the system light/dark choice when enabled. */
+  effectiveTheme(): Theme {
+    if (this.settings.followSystemTheme) {
+      return this.darkQuery?.matches ? "dark" : "light";
+    }
+    return this.settings.theme;
+  }
+
   private applyDocumentSettings(): void {
     const root = document.documentElement;
-    root.dataset.theme = this.settings.theme;
+    const theme = this.effectiveTheme();
+    root.dataset.theme = theme;
     const reduceMotion =
       this.settings.reducedMotion || this.prefersReducedMotion();
     root.classList.toggle("reduce-motion", reduceMotion);
     root.dataset.reduceMotion = String(reduceMotion);
+    root.classList.toggle("display-large", this.settings.displaySize === "large");
+    root.dataset.displaySize = this.settings.displaySize;
 
     const meta = document.querySelector<HTMLMetaElement>(
       'meta[name="theme-color"]',
     );
-    if (meta) meta.content = THEME_COLORS[this.settings.theme];
+    if (meta) meta.content = THEME_COLORS[theme];
   }
 
   private watchMediaPreferences(): void {
     if (typeof window.matchMedia !== "function") return;
     const query = window.matchMedia("(prefers-reduced-motion: reduce)");
     this.mediaQuery = query;
-    const onChange = (): void => {
+    const onMotionChange = (): void => {
       this.applyDocumentSettings();
     };
     if (typeof query.addEventListener === "function") {
-      query.addEventListener("change", onChange);
+      query.addEventListener("change", onMotionChange);
     } else if (typeof query.addListener === "function") {
-      query.addListener(onChange);
+      query.addListener(onMotionChange);
+    }
+
+    const dark = window.matchMedia("(prefers-color-scheme: dark)");
+    this.darkQuery = dark;
+    const onDarkChange = (): void => {
+      if (!this.settings.followSystemTheme) return;
+      this.applyDocumentSettings();
+      this.emitState(Date.now(), true);
+    };
+    if (typeof dark.addEventListener === "function") {
+      dark.addEventListener("change", onDarkChange);
+    } else if (typeof dark.addListener === "function") {
+      dark.addListener(onDarkChange);
     }
   }
 
@@ -348,6 +441,9 @@ export class TalkingTimerApp {
     window.addEventListener("hashchange", () => {
       this.syncFromLocation();
     });
+    window.addEventListener("storage", (event) => {
+      this.handleStorageEvent(event);
+    });
 
     // Restored running timers need one user gesture before Web Audio can
     // resume; capture the first interaction anywhere in the page.
@@ -375,8 +471,14 @@ export class TalkingTimerApp {
     void this.engine.unlock();
   }
 
+  private cancelSpeech(): void {
+    this.speech.cancel();
+    this.speechPreviewActive = false;
+    this.engine.duckFocus(false);
+  }
+
   private handleUserGesture(): void {
-    if (this.active?.status !== "running") return;
+    if (this.active?.status !== "running" || this.isFollower) return;
     if (!this.focusPendingGesture && this.engine.getContextState() === "running") {
       return;
     }
@@ -388,6 +490,7 @@ export class TalkingTimerApp {
   private isFocusSoundAllowed(): boolean {
     return (
       this.active?.status === "running" &&
+      !this.isFollower &&
       !this.muted &&
       !this.settings.examMode &&
       document.visibilityState !== "hidden" &&
@@ -417,6 +520,7 @@ export class TalkingTimerApp {
   private syncWakeLock(): void {
     const shouldHold =
       this.settings.wakeLock &&
+      !this.isFollower &&
       this.active?.status === "running" &&
       document.visibilityState !== "hidden";
 
@@ -433,6 +537,7 @@ export class TalkingTimerApp {
     void this.wakeLock.acquire().then((ok) => {
       const stillWanted =
         this.settings.wakeLock &&
+        !this.isFollower &&
         this.active?.status === "running" &&
         document.visibilityState !== "hidden";
       if (!ok && stillWanted) this.notifyWakeLockUnavailable();
@@ -448,6 +553,23 @@ export class TalkingTimerApp {
     );
   }
 
+  /**
+   * Takes ownership of a timer that another tab was driving. Called before
+   * mutating an active session so the old owner tab becomes a silent follower.
+   */
+  private claimOwnership(): void {
+    const active = this.active;
+    if (!active || active.owner === this.tabId) return;
+    this.active = { ...active, owner: this.tabId };
+    saveActive(this.active);
+    if (active.status === "running") {
+      this.unlockAudio();
+      this.syncFocusSound();
+      this.syncWakeLock();
+    }
+    this.emitState(Date.now(), true);
+  }
+
   /* ---------------------------------------------------------------------- */
   /* Sound previews                                                         */
   /* ---------------------------------------------------------------------- */
@@ -457,6 +579,7 @@ export class TalkingTimerApp {
       SPEECH_PREVIEW_TEXT,
       this.settings.voiceRate,
       this.settings.preferredVoiceURI,
+      { volume: this.settings.speechVolume / 100 },
     );
     if (!ok) {
       this.speechPreviewActive = false;
@@ -483,14 +606,17 @@ export class TalkingTimerApp {
   stopPreviews(): void {
     this.engine.stopPreview();
     if (this.speechPreviewActive) {
-      this.speech.cancel();
-      this.speechPreviewActive = false;
+      this.cancelSpeech();
     }
   }
 
   /* ---------------------------------------------------------------------- */
   /* Lifecycle                                                              */
   /* ---------------------------------------------------------------------- */
+
+  private sequenceTransitionMs(): number {
+    return this.settings.sequenceTransitionSeconds * 1000;
+  }
 
   /** Called once by main.ts after the first view has been mounted. */
   afterMount(): void {
@@ -502,17 +628,29 @@ export class TalkingTimerApp {
 
       let current = this.active;
       if (current && isSequenceInterstitial(current) && current.sequence) {
-        // Re-arm the 3-second interstitial from "now" so reloading never
-        // cascades through old timestamps.
-        const rearmed: ActiveTimer = {
-          ...current,
-          sequence: { ...current.sequence, pendingNextAt: now + SEQUENCE_TRANSITION_MS },
-        };
-        this.active = rearmed;
-        saveActive(rearmed);
-        this.lastStateSignature = "";
-        this.startTicker();
-        current = rearmed;
+        const transitionMs = this.sequenceTransitionMs();
+        if (transitionMs > 0 && !this.isFollower) {
+          // Re-arm the countdown from "now" so reloading never cascades
+          // through old timestamps.
+          const rearmed: ActiveTimer = {
+            ...current,
+            sequence: { ...current.sequence, pendingNextAt: now + transitionMs },
+          };
+          this.active = rearmed;
+          saveActive(rearmed);
+          this.lastStateSignature = "";
+          this.startTicker();
+          current = rearmed;
+        } else if (transitionMs <= 0 && current.sequence.pendingNextAt != null) {
+          const cleared: ActiveTimer = {
+            ...current,
+            sequence: { ...current.sequence, pendingNextAt: null },
+          };
+          this.active = cleared;
+          if (!this.isFollower) saveActive(cleared);
+          this.lastStateSignature = "";
+          current = cleared;
+        }
       } else if (this.active?.status === "running") {
         this.startTicker();
       }
@@ -535,18 +673,31 @@ export class TalkingTimerApp {
 
     let current = this.active;
     if (current && isSequenceInterstitial(current) && current.sequence) {
-      // Coming back to a finished step always re-arms a fresh 3-second
-      // countdown; nothing advances automatically while hidden.
-      const rearmed: ActiveTimer = {
-        ...current,
-        sequence: { ...current.sequence, pendingNextAt: now + SEQUENCE_TRANSITION_MS },
-      };
-      this.active = rearmed;
-      saveActive(rearmed);
-      this.lastStateSignature = "";
-      this.startTicker();
-      this.emitState(now, true);
-      current = rearmed;
+      const transitionMs = this.sequenceTransitionMs();
+      if (transitionMs > 0 && !this.isFollower) {
+        // Coming back to a finished step always re-arms a fresh countdown;
+        // nothing advances automatically while hidden.
+        const rearmed: ActiveTimer = {
+          ...current,
+          sequence: { ...current.sequence, pendingNextAt: now + transitionMs },
+        };
+        this.active = rearmed;
+        saveActive(rearmed);
+        this.lastStateSignature = "";
+        this.startTicker();
+        this.emitState(now, true);
+        current = rearmed;
+      } else if (transitionMs <= 0 && current.sequence.pendingNextAt != null) {
+        const cleared: ActiveTimer = {
+          ...current,
+          sequence: { ...current.sequence, pendingNextAt: null },
+        };
+        this.active = cleared;
+        if (!this.isFollower) saveActive(cleared);
+        this.lastStateSignature = "";
+        current = cleared;
+        this.emitState(now, true);
+      }
     }
 
     this.flushDeferredFinish(now);
@@ -554,9 +705,11 @@ export class TalkingTimerApp {
     current = this.active;
     if (current?.status === "running") {
       this.startTicker();
-      void this.engine.unlock();
-      this.syncFocusSound();
-      this.syncWakeLock();
+      if (!this.isFollower) {
+        void this.engine.unlock();
+        this.syncFocusSound();
+        this.syncWakeLock();
+      }
     }
   }
 
@@ -568,6 +721,114 @@ export class TalkingTimerApp {
       this.startTicker();
       this.syncWakeLock();
     }
+  }
+
+  /* ---------------------------------------------------------------------- */
+  /* Multi-tab sync (storage events)                                        */
+  /* ---------------------------------------------------------------------- */
+
+  private handleStorageEvent(event: StorageEvent): void {
+    const key = event.key;
+    if (!key) return;
+    const now = Date.now();
+    switch (key) {
+      case STORAGE_KEYS.settings: {
+        this.settings = loadSettings();
+        this.engine.setChimeVolume(this.settings.chimeVolume);
+        this.applyDocumentSettings();
+        if (this.settings.examMode || !this.settings.voiceEnabled) this.cancelSpeech();
+        this.syncFocusSound();
+        this.syncWakeLock();
+        this.emitState(now, true);
+        return;
+      }
+      case STORAGE_KEYS.recent:
+        this.recent = loadRecent();
+        this.emitState(now, true);
+        return;
+      case STORAGE_KEYS.announcements:
+        this.announcements = loadAnnouncementOverrides();
+        this.emitState(now, true);
+        return;
+      case STORAGE_KEYS.sequences:
+        this.userSequences = loadUserSequences();
+        this.emitState(now, true);
+        return;
+      case STORAGE_KEYS.presets:
+        this.userPresets = loadUserPresets();
+        this.emitState(now, true);
+        return;
+      case STORAGE_KEYS.milestones:
+        this.extraMilestones = loadExtraMilestones();
+        this.emitState(now, true);
+        return;
+      case STORAGE_KEYS.active:
+        this.adoptRemoteActive(event.newValue, now);
+        return;
+      default:
+        return;
+    }
+  }
+
+  /** Mirrors another tab's timer change without writing storage back. */
+  private adoptRemoteActive(rawValue: string | null, now: number): void {
+    const currentJson = this.active ? JSON.stringify(this.active) : null;
+    if (rawValue === currentJson) return;
+
+    let remote: ActiveTimer | null = null;
+    if (rawValue != null) {
+      try {
+        remote = restoreActive(JSON.parse(rawValue), now);
+      } catch {
+        remote = null;
+      }
+    }
+
+    const hadActive = this.active !== null;
+    if (!remote) {
+      if (!hadActive) return;
+      this.stopTicker();
+      this.clearAutoReturnTimer();
+      this.cancelSpeech();
+      this.engine.stopFocus();
+      this.engine.stopPreview();
+      this.wakeLock.release();
+      this.deferredFinish = null;
+      this.focusPendingGesture = false;
+      this.screenLocked = false;
+      this.active = null;
+      this.lastStateSignature = "";
+      if (this.route === "timer") this.navigate("home", { replace: true });
+      this.emitState(now, true);
+      return;
+    }
+
+    this.stopTicker();
+    this.clearAutoReturnTimer();
+    this.screenLocked = false;
+    this.active = remote;
+    this.deferredFinish = null;
+    this.lastStateSignature = "";
+    if (
+      remote.status === "running" ||
+      (isSequenceInterstitial(remote) && remote.sequence?.pendingNextAt != null)
+    ) {
+      this.startTicker();
+    }
+    if (this.isFollower) {
+      this.cancelSpeech();
+      this.engine.stopFocus();
+      this.wakeLock.release();
+      this.focusPendingGesture = false;
+    } else {
+      this.focusPendingGesture = remote.status === "running";
+      this.syncFocusSound();
+      this.syncWakeLock();
+    }
+    if (this.route === "home") this.navigate("timer", { replace: true, focus: false });
+    this.scheduleAutoReturn(remote, now, remote.finishedAt ?? now);
+    this.emitState(now, true);
+    if (!hadActive) this.emit("toast", "다른 탭에서 시작한 타이머를 이어받았어요.");
   }
 
   /* ---------------------------------------------------------------------- */
@@ -585,6 +846,8 @@ export class TalkingTimerApp {
   ): void {
     const target = this.resolveRoute(route, this.active);
     const hash = `#/${target}`;
+
+    if (target !== "timer" && this.screenLocked) this.screenLocked = false;
 
     if (target !== this.route) {
       const state = options.from ? { ttFrom: options.from } : null;
@@ -611,6 +874,7 @@ export class TalkingTimerApp {
       window.history.replaceState(window.history.state, "", canonical);
     }
     if (target === this.route) return;
+    if (target !== "timer" && this.screenLocked) this.screenLocked = false;
     this.route = target;
     this.lastStateSignature = "";
     this.updateDocumentTitle();
@@ -657,7 +921,35 @@ export class TalkingTimerApp {
     return true;
   }
 
+  /** Starts a saved user preset with its own label while sharing custom texts. */
+  startUserPreset(id: string): boolean {
+    const preset = this.userPresets.find((item) => item.id === id);
+    if (!preset) return false;
+    const now = Date.now();
+    const base = startTimer(
+      { minutes: preset.minutes, kind: preset.kind } satisfies CustomPreset,
+      now,
+    );
+    const active: ActiveTimer = {
+      ...base,
+      label: preset.label,
+      userPresetId: preset.id,
+    };
+    const recentEntry: RecentPreset = {
+      presetId: "custom",
+      minutes: preset.minutes,
+      usedAt: now,
+      userPresetId: preset.id,
+      label: preset.label,
+    };
+    this.beginSession(active, now, recentEntry);
+    return true;
+  }
+
   startRecent(entry: RecentPreset): void {
+    if (entry.userPresetId && this.startUserPreset(entry.userPresetId)) {
+      return;
+    }
     if (entry.presetId === "custom") {
       this.startCustom(entry.minutes);
       return;
@@ -703,24 +995,26 @@ export class TalkingTimerApp {
     this.stopPreviews();
     this.unlockAudio();
     this.clearAutoReturnTimer();
-    this.active = active;
+    this.active = { ...active, owner: this.tabId };
     this.deferredFinish = null;
     this.focusPendingGesture = false;
+    this.screenLocked = false;
 
     if (recentEntry) {
       this.recent = addRecent(this.recent, recentEntry);
       saveRecent(this.recent);
     }
-    saveActive(active);
+    saveActive(this.active);
 
     this.lastStateSignature = "";
     this.navigate("timer", { push: true });
 
-    // Evaluate immediately and synchronously inside the click/keydown gesture:
-    // this both paints 03:00 without a tick delay and lets iOS start TTS.
+    // Start the focus bed first so the start announcement can duck it, then
+    // evaluate immediately inside the click/keydown gesture: this paints
+    // 03:00 without a tick delay and lets iOS start TTS.
+    this.syncFocusSound();
     this.processTick(now);
     this.startTicker();
-    this.syncFocusSound();
     this.syncWakeLock();
     if (this.settings.fullscreenOnStart) {
       void this.enterFullscreenOnStart();
@@ -757,9 +1051,12 @@ export class TalkingTimerApp {
 
   pause(): void {
     if (!this.active || this.active.status !== "running") return;
+    this.claimOwnership();
+    const current = this.active;
+    if (!current) return;
     const now = Date.now();
-    const paused = pauseTimer(this.active, now);
-    if (paused === this.active) {
+    const paused = pauseTimer(current, now);
+    if (paused === current) {
       // Time already ran out; let the tick deliver the finish announcement.
       this.processTick(now);
       return;
@@ -768,8 +1065,7 @@ export class TalkingTimerApp {
     this.active = paused;
     saveActive(paused);
     this.stopTicker();
-    this.speech.cancel();
-    this.speechPreviewActive = false;
+    this.cancelSpeech();
     this.engine.stopFocus();
     this.wakeLock.release();
     this.emitState(now, true);
@@ -777,8 +1073,11 @@ export class TalkingTimerApp {
 
   resume(): void {
     if (!this.active || this.active.status !== "paused") return;
+    this.claimOwnership();
+    const current = this.active;
+    if (!current) return;
     const now = Date.now();
-    this.active = resumeTimer(this.active, now);
+    this.active = resumeTimer(current, now);
     saveActive(this.active);
     this.unlockAudio();
 
@@ -791,12 +1090,22 @@ export class TalkingTimerApp {
     this.emitState(now, false);
   }
 
+  /** +1 minute shortcut kept for existing callers and tests. */
   addMinute(): boolean {
+    return this.addMinutes(1);
+  }
+
+  /** Extends the current timer by 1 or 5 whole minutes (capped at 180). */
+  addMinutes(count: number): boolean {
     if (!this.active) return false;
+    if (!Number.isInteger(count) || count < 1 || count > 5) return false;
+    this.claimOwnership();
+    const current = this.active;
+    if (!current) return false;
     const now = Date.now();
-    const next = addOneMinute(this.active, now);
-    if (next === this.active) {
-      if (this.active.status !== "finished") {
+    const next = addTimerMinutes(current, now, count, this.extraMilestones);
+    if (next === current) {
+      if (current.status !== "finished") {
         this.emit("toast", `최대 ${MAX_MINUTES}분까지 늘릴 수 있어요.`);
       }
       return false;
@@ -805,6 +1114,56 @@ export class TalkingTimerApp {
     this.active = next;
     saveActive(next);
     if (next.status === "running") this.startTicker();
+    this.emitState(now, true);
+    return true;
+  }
+
+  /** Cuts up to one minute from the remaining time (planned total stays). */
+  subtractMinute(): boolean {
+    if (!this.active) return false;
+    this.claimOwnership();
+    const current = this.active;
+    if (!current) return false;
+    const now = Date.now();
+    const next = subtractTimerMinute(current, now, this.extraMilestones);
+    if (next === current) return false;
+
+    if (next.status === "paused" && (next.remainingMs ?? 0) <= 0) {
+      this.active = { ...next, status: "running", remainingMs: null, endsAt: now };
+    } else {
+      this.active = next;
+    }
+    saveActive(this.active);
+    this.processTick(now);
+    if (this.active?.status === "running") this.startTicker();
+    this.emit("toast", "1분 줄였어요.");
+    this.emitState(now, true);
+    return true;
+  }
+
+  /** Finish-screen extension: 1분 더 / 5분 더 for single timers. */
+  extendFinished(minutes: number): boolean {
+    if (minutes !== 1 && minutes !== 5) return false;
+    this.claimOwnership();
+    const current = this.active;
+    if (!current || current.status !== "finished" || current.sequence) return false;
+    const now = Date.now();
+    const extended = extendAfterFinish(current, minutes, now);
+    if (extended.status !== "running") return false;
+    const next: ActiveTimer = { ...extended, owner: this.tabId };
+
+    this.clearAutoReturnTimer();
+    this.unlockAudio();
+    this.active = next;
+    this.deferredFinish = null;
+    this.lastStateSignature = "";
+    saveActive(next);
+
+    this.processTick(now);
+    this.deliverAnnouncements([`${minutes}분 더 드립니다.`], false, now, false, null);
+    this.startTicker();
+    this.syncFocusSound();
+    this.syncWakeLock();
     this.emitState(now, true);
     return true;
   }
@@ -821,11 +1180,26 @@ export class TalkingTimerApp {
       return;
     }
 
-    const presetId = this.active.presetId;
+    const previous = this.active;
+    if (previous.userPresetId) {
+      if (this.startUserPreset(previous.userPresetId)) return;
+      const minutes = normalizeMinutes(Math.round(previous.plannedMs / MINUTE_MS));
+      const fallback: ActiveTimer = {
+        ...startTimer({ minutes, kind: previous.kind }, now),
+        label: previous.label,
+      };
+      this.beginSession(fallback, now, {
+        presetId: "custom",
+        minutes,
+        usedAt: now,
+        label: previous.label,
+      });
+      return;
+    }
+
+    const presetId = previous.presetId;
     if (presetId === "custom") {
-      const minutes = normalizeMinutes(
-        Math.round(this.active.plannedMs / MINUTE_MS),
-      );
+      const minutes = normalizeMinutes(Math.round(previous.plannedMs / MINUTE_MS));
       this.startPreset({ minutes, kind: "focus" }, now, minutes);
       return;
     }
@@ -837,13 +1211,13 @@ export class TalkingTimerApp {
   resetToHome(): void {
     this.stopTicker();
     this.clearAutoReturnTimer();
-    this.speech.cancel();
-    this.speechPreviewActive = false;
+    this.cancelSpeech();
     this.engine.stopFocus();
     this.engine.stopPreview();
     this.wakeLock.release();
     this.deferredFinish = null;
     this.focusPendingGesture = false;
+    this.screenLocked = false;
     this.active = null;
     clearActive();
     this.lastStateSignature = "";
@@ -855,6 +1229,16 @@ export class TalkingTimerApp {
     if (this.active?.status === "finished" || this.active == null) {
       this.resetToHome();
     }
+  }
+
+  /* ---------------------------------------------------------------------- */
+  /* Screen lock (kiosk)                                                    */
+  /* ---------------------------------------------------------------------- */
+
+  setScreenLocked(locked: boolean): void {
+    if (this.screenLocked === locked) return;
+    this.screenLocked = locked;
+    this.emitState(Date.now(), true);
   }
 
   /* ---------------------------------------------------------------------- */
@@ -918,7 +1302,17 @@ export class TalkingTimerApp {
     const current = this.active;
     if (!current?.sequence || !isSequenceInterstitial(current)) return;
     const run = current.sequence;
-    const next = startSequenceStep(run, run.stepIndex + 1, now);
+    const nextOccurrence = getNextOccurrence(run);
+    if (!nextOccurrence) return;
+    const next: ActiveTimer = {
+      ...startSequenceStep(
+        run,
+        nextOccurrence.stepIndex,
+        now,
+        nextOccurrence.repeatIndex,
+      ),
+      owner: this.tabId,
+    };
 
     this.clearAutoReturnTimer();
     this.unlockAudio();
@@ -927,30 +1321,45 @@ export class TalkingTimerApp {
     this.lastStateSignature = "";
     saveActive(next);
 
+    this.syncFocusSound();
     this.processTick(now);
     this.startTicker();
-    this.syncFocusSound();
     this.syncWakeLock();
+    this.emitState(now, true);
   }
 
   /** Skips the current running/paused step immediately without finish cues. */
   skipSequenceStep(): void {
-    const current = this.active;
     if (
-      !current?.sequence ||
-      (current.status !== "running" && current.status !== "paused")
+      !this.active?.sequence ||
+      (this.active.status !== "running" && this.active.status !== "paused")
     ) {
       return;
     }
+    this.claimOwnership();
+    const current = this.active;
+    if (!current?.sequence) return;
     const now = Date.now();
     const run = current.sequence;
+    const record = buildStepRecord(current, now, true);
+    const runWithRecord = record ? appendStepRecord(run, record) : run;
 
     if (!hasNextSequenceStep(run)) {
-      this.finishSequenceBySkip(now);
+      this.finishSequenceBySkip(now, runWithRecord);
       return;
     }
 
-    const next = startSequenceStep(run, run.stepIndex + 1, now);
+    const nextOccurrence = getNextOccurrence(run);
+    if (!nextOccurrence) return;
+    const next: ActiveTimer = {
+      ...startSequenceStep(
+        runWithRecord,
+        nextOccurrence.stepIndex,
+        now,
+        nextOccurrence.repeatIndex,
+      ),
+      owner: this.tabId,
+    };
     this.clearAutoReturnTimer();
     this.unlockAudio();
     this.active = next;
@@ -958,19 +1367,22 @@ export class TalkingTimerApp {
     this.lastStateSignature = "";
     saveActive(next);
 
+    this.syncFocusSound();
     this.processTick(now);
     this.startTicker();
-    this.syncFocusSound();
     this.syncWakeLock();
+    this.emitState(now, true);
   }
 
-  private finishSequenceBySkip(now: number): void {
+  private finishSequenceBySkip(
+    now: number,
+    runWithRecord: NonNullable<ActiveTimer["sequence"]>,
+  ): void {
     const current = this.active;
     if (!current?.sequence) return;
     this.stopTicker();
     this.clearAutoReturnTimer();
-    this.speech.cancel();
-    this.speechPreviewActive = false;
+    this.cancelSpeech();
     this.engine.stopFocus();
     this.wakeLock.release();
     this.deferredFinish = null;
@@ -981,7 +1393,7 @@ export class TalkingTimerApp {
       endsAt: null,
       remainingMs: null,
       finishedAt: now,
-      sequence: { ...current.sequence, pendingNextAt: null },
+      sequence: { ...runWithRecord, pendingNextAt: null },
     };
     this.active = finished;
     this.lastStateSignature = "";
@@ -992,33 +1404,51 @@ export class TalkingTimerApp {
     this.scheduleAutoReturn(finished, now, now);
   }
 
-  /** Confirmed by the view before calling; restarts the previous step fresh. */
+  /** Confirmed by the view before calling; restarts the previous occurrence. */
   goToPreviousSequenceStep(): void {
-    const current = this.active;
     if (
-      !current?.sequence ||
-      current.sequence.stepIndex <= 0 ||
-      (current.status !== "running" && current.status !== "paused")
+      !this.active?.sequence ||
+      (this.active.status !== "running" && this.active.status !== "paused")
     ) {
       return;
     }
+    this.claimOwnership();
+    const current = this.active;
+    if (!current?.sequence) return;
+    const run = current.sequence;
+    const previous = getPreviousOccurrence(run);
+    if (!previous) return;
     const now = Date.now();
-    const previous = startSequenceStep(
-      current.sequence,
-      current.sequence.stepIndex - 1,
-      now,
+    const keepCount = occurrenceOrdinal(
+      {
+        steps: run.steps,
+        stepIndex: previous.stepIndex,
+        repeatIndex: previous.repeatIndex,
+      },
+      previous.repeatIndex,
     );
+    const truncated = truncateCompletedSteps(run, keepCount);
+    const next: ActiveTimer = {
+      ...startSequenceStep(
+        truncated,
+        previous.stepIndex,
+        now,
+        previous.repeatIndex,
+      ),
+      owner: this.tabId,
+    };
     this.clearAutoReturnTimer();
     this.unlockAudio();
-    this.active = previous;
+    this.active = next;
     this.deferredFinish = null;
     this.lastStateSignature = "";
-    saveActive(previous);
+    saveActive(next);
 
+    this.syncFocusSound();
     this.processTick(now);
     this.startTicker();
-    this.syncFocusSound();
     this.syncWakeLock();
+    this.emitState(now, true);
   }
 
   /* ---------------------------------------------------------------------- */
@@ -1028,6 +1458,7 @@ export class TalkingTimerApp {
   announceRemaining(): void {
     const active = this.active;
     if (!active) return;
+    this.claimOwnership();
     const now = Date.now();
     let text: string;
 
@@ -1073,8 +1504,7 @@ export class TalkingTimerApp {
 
     this.muted = !this.muted;
     if (this.muted) {
-      this.speech.cancel();
-      this.speechPreviewActive = false;
+      this.cancelSpeech();
       this.engine.stopFocus();
     } else {
       this.unlockAudio();
@@ -1093,11 +1523,10 @@ export class TalkingTimerApp {
   }
 
   setAnnouncementField(
-    presetId: BuiltInPresetId,
+    presetId: PresetId,
     field: AnnouncementField,
     rawValue: string | null,
   ): boolean {
-    const preset = getBuiltInPreset(presetId);
     const next = cloneAnnouncementOverrides(this.announcements);
     const current = { ...(next[presetId] ?? {}) };
 
@@ -1111,7 +1540,7 @@ export class TalkingTimerApp {
       ) {
         return false;
       }
-      const defaultTemplate = preset.announcements[field];
+      const defaultTemplate = getDefaultAnnouncementTemplate(presetId, field);
       if (trimmed === defaultTemplate) delete current[field];
       else current[field] = trimmed;
     }
@@ -1126,13 +1555,102 @@ export class TalkingTimerApp {
     return true;
   }
 
-  resetAnnouncementOverride(presetId: BuiltInPresetId): void {
+  resetAnnouncementOverride(presetId: PresetId): void {
     const next = cloneAnnouncementOverrides(this.announcements);
     delete next[presetId];
     this.announcements = sanitizeAnnouncementOverrides(next);
     saveAnnouncementOverrides(this.announcements);
     this.emitState(Date.now(), true);
   }
+
+  /* ---------------------------------------------------------------------- */
+  /* Extra milestones                                                       */
+  /* ---------------------------------------------------------------------- */
+
+  addExtraMilestone(input: { secondsBeforeEnd: number; text: string }): ExtraMilestone | null {
+    if (this.extraMilestones.length >= MAX_EXTRA_MILESTONES) {
+      this.emit(
+        "toast",
+        `추가 알림 시점은 최대 ${MAX_EXTRA_MILESTONES}개까지 저장할 수 있어요.`,
+      );
+      return null;
+    }
+    const milestone = sanitizeExtraMilestone({
+      id: createMilestoneId(),
+      secondsBeforeEnd: input.secondsBeforeEnd,
+      text: input.text,
+    });
+    if (!milestone) return null;
+    const next = sanitizeExtraMilestones([...this.extraMilestones, milestone]);
+    this.extraMilestones = next;
+    saveExtraMilestones(next);
+    this.emit("toast", "알림 시점을 추가했어요.");
+    this.emitState(Date.now(), true);
+    return milestone;
+  }
+
+  removeExtraMilestone(id: string): void {
+    const next = this.extraMilestones.filter((item) => item.id !== id);
+    if (next.length === this.extraMilestones.length) return;
+    this.extraMilestones = next;
+    saveExtraMilestones(next);
+    this.emit("toast", "알림 시점을 삭제했어요.");
+    this.emitState(Date.now(), true);
+  }
+
+  /* ---------------------------------------------------------------------- */
+  /* User presets                                                           */
+  /* ---------------------------------------------------------------------- */
+
+  saveUserPreset(preset: UserPreset): UserPreset | null {
+    const sanitized = sanitizeUserPreset({ ...preset });
+    if (!sanitized) return null;
+    const next = this.userPresets.map((item) => item);
+    const index = next.findIndex((item) => item.id === sanitized.id);
+    if (index >= 0) {
+      next[index] = sanitized;
+    } else {
+      if (next.length >= MAX_USER_PRESETS) {
+        this.emit(
+          "toast",
+          `나만의 프리셋은 최대 ${MAX_USER_PRESETS}개까지 저장할 수 있어요.`,
+        );
+        return null;
+      }
+      next.push(sanitized);
+    }
+    this.userPresets = next;
+    saveUserPresets(next);
+    this.emit("toast", "프리셋을 저장했어요.");
+    this.emitState(Date.now(), true);
+    return sanitized;
+  }
+
+  deleteUserPreset(id: string): void {
+    const next = this.userPresets.filter((item) => item.id !== id);
+    if (next.length === this.userPresets.length) return;
+    this.userPresets = next;
+    saveUserPresets(next);
+    this.emit("toast", "프리셋을 삭제했어요.");
+    this.emitState(Date.now(), true);
+  }
+
+  moveUserPreset(id: string, delta: -1 | 1): void {
+    const index = this.userPresets.findIndex((item) => item.id === id);
+    const target = index + delta;
+    if (index < 0 || target < 0 || target >= this.userPresets.length) return;
+    const next = this.userPresets.slice();
+    const [moved] = next.splice(index, 1);
+    if (!moved) return;
+    next.splice(target, 0, moved);
+    this.userPresets = next;
+    saveUserPresets(next);
+    this.emitState(Date.now(), true);
+  }
+
+  /* ---------------------------------------------------------------------- */
+  /* Backup, import, and share links                                        */
+  /* ---------------------------------------------------------------------- */
 
   createLibraryExport(): { filename: string; content: string } {
     const now = Date.now();
@@ -1142,12 +1660,44 @@ export class TalkingTimerApp {
         this.announcements,
         this.userSequences,
         now,
+        {
+          presets: this.userPresets,
+          milestones: this.extraMilestones,
+          settings: this.settings,
+        },
       ),
     };
   }
 
   previewLibraryImport(text: string): LibraryImportResult {
-    return parseLibraryJson(text, this.userSequences);
+    return parseLibraryJson(
+      text,
+      this.userSequences,
+      this.userPresets,
+      this.extraMilestones,
+    );
+  }
+
+  previewShareImport(code: string): LibraryImportResult {
+    return parseShareCode(
+      code,
+      this.userSequences,
+      this.userPresets,
+      this.extraMilestones,
+    );
+  }
+
+  /** Builds a ?share= link containing texts, rhythms, presets, and milestones. */
+  createShareLink(): string {
+    const code = encodeShareCode(
+      this.announcements,
+      this.userSequences,
+      this.userPresets,
+      this.extraMilestones,
+      Date.now(),
+    );
+    const base = `${window.location.origin}${window.location.pathname}`;
+    return `${base}?share=${code}`;
   }
 
   applyLibraryImport(result: LibraryImportSuccess): void {
@@ -1156,10 +1706,41 @@ export class TalkingTimerApp {
       result.overrides,
     );
     this.userSequences = sanitizeUserSequences(result.sequences);
+    this.userPresets = sanitizeUserPresets(result.presets);
+    this.extraMilestones = sanitizeExtraMilestones(result.milestones);
     saveAnnouncementOverrides(this.announcements);
     saveUserSequences(this.userSequences);
+    saveUserPresets(this.userPresets);
+    saveExtraMilestones(this.extraMilestones);
+    if (result.settings) this.applyImportedSettings(result.settings);
     this.emit("toast", "가져왔어요.");
     this.emitState(Date.now(), true);
+  }
+
+  private applyImportedSettings(imported: Settings): void {
+    const previous = this.settings;
+    const next = sanitizeSettings(imported);
+    this.settings = next;
+    saveSettings(next);
+    if (
+      (previous.voiceEnabled && !next.voiceEnabled) ||
+      (!previous.examMode && next.examMode)
+    ) {
+      this.cancelSpeech();
+    }
+    this.engine.setChimeVolume(next.chimeVolume);
+    this.applyDocumentSettings();
+    if (this.active?.status === "running") {
+      if (next.examMode) {
+        this.engine.stopFocus();
+      } else {
+        this.unlockAudio();
+        this.syncFocusSound();
+      }
+    }
+    this.syncWakeLock();
+    const now = Date.now();
+    this.scheduleAutoReturn(this.active, now, now);
   }
 
   async installApp(): Promise<void> {
@@ -1177,6 +1758,55 @@ export class TalkingTimerApp {
   }
 
   /* ---------------------------------------------------------------------- */
+  /* Notifications                                                          */
+  /* ---------------------------------------------------------------------- */
+
+  /** Requests permission (inside a user gesture) and enables finish alerts. */
+  async enableFinishNotification(): Promise<boolean> {
+    if (typeof Notification === "undefined") {
+      this.emit("toast", "이 브라우저는 알림을 지원하지 않아요.");
+      return false;
+    }
+    let permission = Notification.permission;
+    if (permission === "default") {
+      try {
+        permission = await Notification.requestPermission();
+      } catch {
+        permission = "denied";
+      }
+    }
+    if (permission !== "granted") {
+      this.emit(
+        "toast",
+        "알림 권한이 허용되지 않아요. 브라우저 설정에서 알림을 허용해 주세요.",
+      );
+      return false;
+    }
+    this.updateSettings({ notifyOnFinish: true });
+    return true;
+  }
+
+  private notifyHiddenFinish(text: string): void {
+    if (!this.settings.notifyOnFinish || this.isFollower) return;
+    if (document.visibilityState !== "hidden") return;
+    if (typeof Notification === "undefined" || Notification.permission !== "granted") {
+      return;
+    }
+    try {
+      const notification = new Notification("말하는 교실 타이머", {
+        body: text,
+        tag: "talking-timer-finish",
+      });
+      notification.onclick = () => {
+        window.focus();
+        notification.close();
+      };
+    } catch {
+      // Notification failures must never affect the timer.
+    }
+  }
+
+  /* ---------------------------------------------------------------------- */
   /* Settings                                                               */
   /* ---------------------------------------------------------------------- */
 
@@ -1187,12 +1817,13 @@ export class TalkingTimerApp {
     saveSettings(next);
 
     if (previous.voiceEnabled && !next.voiceEnabled) {
-      this.speech.cancel();
-      this.speechPreviewActive = false;
+      this.cancelSpeech();
     }
     if (!previous.examMode && next.examMode) {
-      this.speech.cancel();
-      this.speechPreviewActive = false;
+      this.cancelSpeech();
+    }
+    if (previous.chimeVolume !== next.chimeVolume) {
+      this.engine.setChimeVolume(next.chimeVolume);
     }
 
     this.applyDocumentSettings();
@@ -1215,6 +1846,7 @@ export class TalkingTimerApp {
     if (
       previous.wakeLock !== next.wakeLock ||
       previous.theme !== next.theme ||
+      previous.followSystemTheme !== next.followSystemTheme ||
       this.active?.status === "running"
     ) {
       this.syncWakeLock();
@@ -1231,6 +1863,7 @@ export class TalkingTimerApp {
   resetSettings(): void {
     this.settings = { ...DEFAULT_SETTINGS };
     saveSettings(this.settings);
+    this.engine.setChimeVolume(this.settings.chimeVolume);
     this.applyDocumentSettings();
     if (this.active?.status === "running") {
       this.unlockAudio();
@@ -1292,25 +1925,38 @@ export class TalkingTimerApp {
       return;
     }
 
+    // Followers only mirror state; the owner tab drives transitions.
+    if (this.isFollower) {
+      if (this.shouldTick()) this.startTicker();
+      else this.stopTicker();
+      this.emitState(now);
+      return;
+    }
+
     const { next: proposed, speak, chime } = dueAnnouncements(
       previous,
       this.settings,
       now,
       this.announcements,
+      this.extraMilestones,
     );
     const justFinished =
       previous.status === "running" && proposed.status === "finished";
 
     let next = proposed;
-    if (justFinished && next.sequence && hasNextSequenceStep(next.sequence)) {
-      const pendingNextAt =
-        document.visibilityState === "hidden"
-          ? null
-          : now + SEQUENCE_TRANSITION_MS;
-      next = {
-        ...next,
-        sequence: { ...next.sequence, pendingNextAt },
-      };
+    if (justFinished && next.sequence) {
+      const finishedAt = next.finishedAt ?? now;
+      const record = buildStepRecord(previous, finishedAt, false);
+      let run = record ? appendStepRecord(next.sequence, record) : next.sequence;
+      if (hasNextSequenceStep(run)) {
+        const transitionMs = this.sequenceTransitionMs();
+        const pendingNextAt =
+          document.visibilityState === "hidden" || transitionMs <= 0
+            ? null
+            : now + transitionMs;
+        run = { ...run, pendingNextAt };
+      }
+      next = { ...next, sequence: run };
     }
 
     if (next !== previous) {
@@ -1324,8 +1970,8 @@ export class TalkingTimerApp {
       }
     }
 
+    const hidden = document.visibilityState === "hidden";
     if (speak.length > 0 || chime) {
-      const hidden = document.visibilityState === "hidden";
       if (justFinished && hidden) {
         // Deliver the finish cue when the teacher actually returns to the tab.
         this.deferredFinish = {
@@ -1339,11 +1985,17 @@ export class TalkingTimerApp {
 
     if (justFinished) {
       if (isSequenceInterstitial(next)) {
-        // No auto-return between steps; the 3-second countdown takes over.
+        // No auto-return between steps; the countdown takes over.
         this.clearAutoReturnTimer();
       } else {
         this.stopTicker();
         this.scheduleAutoReturn(next, now, next.finishedAt ?? now);
+        const notifyText =
+          speak[0] ||
+          (next.sequence
+            ? "수업 리듬을 마쳤습니다."
+            : resolveAnnouncements(next.presetId, next.plannedMs, this.announcements).finish);
+        this.notifyHiddenFinish(notifyText);
       }
     }
 
@@ -1415,7 +2067,7 @@ export class TalkingTimerApp {
     const pending = this.deferredFinish;
     if (!pending) return;
     this.deferredFinish = null;
-    if (!this.active || this.active.status !== "finished") return;
+    if (!this.active || this.active.status !== "finished" || this.isFollower) return;
 
     const fallback = resolveAnnouncements(
       this.active.presetId,
@@ -1443,30 +2095,57 @@ export class TalkingTimerApp {
       justFinished &&
       finishedAt != null &&
       now - finishedAt > FINISH_AUDIO_WINDOW_MS;
-    const soundAllowed = !this.muted && !this.settings.examMode;
-
-    for (const text of texts) {
-      // Captions and screen-reader announcements always happen, even muted,
-      // in exam mode, or without a Korean voice.
-      this.emit("announcement", { text });
-      if (
-        !staleFinish &&
-        soundAllowed &&
-        this.settings.voiceEnabled &&
-        this.voiceStatus !== "unavailable"
-      ) {
-        this.speechPreviewActive = false;
-        this.speech.speak(text, this.settings.voiceRate, this.settings.preferredVoiceURI);
-      }
-    }
-
-    if (
+    const soundAllowed = !this.muted && !this.settings.examMode && !this.isFollower;
+    const voiceAllowed =
+      soundAllowed &&
+      this.settings.voiceEnabled &&
+      this.voiceStatus !== "unavailable";
+    const chimeAllowed =
       chime &&
       justFinished &&
       !staleFinish &&
       soundAllowed &&
-      this.settings.chimeEnabled
-    ) {
+      this.settings.chimeEnabled;
+
+    let chimeScheduled = false;
+    for (const text of texts) {
+      // Captions and screen-reader announcements always happen, even muted,
+      // in exam mode, or without a Korean voice.
+      this.emit("announcement", { text });
+      if (staleFinish || !voiceAllowed) continue;
+
+      this.speechPreviewActive = false;
+      const wantsChime = chimeAllowed && !chimeScheduled;
+      if (wantsChime) chimeScheduled = true;
+
+      // Duck the focus bed before speaking; onEnd (or the fallback timer in
+      // SpeechService) restores it and plays the chime after the voice.
+      let duckedHere = false;
+      if (this.engine.isFocusActive()) {
+        this.engine.duckFocus(true);
+        duckedHere = true;
+      }
+      const restoreAndChime = (): void => {
+        if (duckedHere) {
+          duckedHere = false;
+          this.engine.duckFocus(false);
+        }
+        if (wantsChime) this.engine.playChime(this.settings.chimePattern);
+      };
+
+      const ok = this.speech.speak(
+        text,
+        this.settings.voiceRate,
+        this.settings.preferredVoiceURI,
+        {
+          volume: this.settings.speechVolume / 100,
+          onEnd: restoreAndChime,
+        },
+      );
+      if (!ok) restoreAndChime();
+    }
+
+    if (chimeAllowed && !chimeScheduled) {
       this.engine.playChime(this.settings.chimePattern);
     }
   }
@@ -1494,9 +2173,11 @@ export class TalkingTimerApp {
       sequenceSignature = [
         run.runId,
         run.stepIndex,
+        run.repeatIndex ?? 0,
         run.steps.length,
         run.pendingNextAt ?? "",
         countdown,
+        run.completedSteps?.length ?? 0,
       ].join(":");
     }
     return [
@@ -1506,10 +2187,15 @@ export class TalkingTimerApp {
       active?.kind ?? "",
       active?.plannedMs ?? 0,
       active?.fired.join("+") ?? "",
+      active?.stats?.extendedMs ?? 0,
+      active?.stats?.reducedMs ?? 0,
       secondsLeft,
       this.muted ? "muted" : "sound",
       this.settings.examMode ? "exam" : "normal",
       this.settings.autoReturnSeconds,
+      this.settings.sequenceTransitionSeconds,
+      this.screenLocked ? "locked" : "unlocked",
+      this.isFollower ? "follower" : "owner",
       this.fullscreenSupported ? "fs-on" : "fs-off",
       this.fullscreenActive ? "fullscreen" : "windowed",
       sequenceSignature,
@@ -1541,7 +2227,10 @@ export class TalkingTimerApp {
       const next = getNextSequenceStep(active.sequence);
       const pendingAt = active.sequence.pendingNextAt;
       const sec = pendingAt != null ? Math.max(0, Math.ceil((pendingAt - now) / 1000)) : 3;
-      document.title = `다음: ${next?.label ?? "다음 단계"} · ${sec}초 뒤 — ${appName}`;
+      document.title =
+        pendingAt != null
+          ? `다음: ${next?.label ?? "다음 단계"} · ${sec}초 뒤 — ${appName}`
+          : `다음: ${next?.label ?? "다음 단계"} — ${appName}`;
       return;
     }
     const remaining = formatRemaining(remainingMs(active, now));

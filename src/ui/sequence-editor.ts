@@ -4,13 +4,16 @@ import {
 } from "../domain/presets";
 import {
   MAX_SEQUENCE_LABEL,
+  MAX_SEQUENCE_REPEAT,
   MAX_SEQUENCE_STEPS,
   MAX_STEP_LABEL,
   createBuiltInSequenceStep,
   createCustomSequenceStep,
   createSequenceId,
+  moveStepTo,
   sanitizeSequenceStep,
   sanitizeUserSequenceTemplate,
+  stepRepeat,
 } from "../domain/sequences";
 import type {
   SequenceStep,
@@ -38,6 +41,7 @@ export class SequenceEditorDialog {
   private readonly stepsList: HTMLElement;
   private readonly stepsCount: HTMLElement;
   private readonly addPresetSelect: HTMLSelectElement;
+  private readonly addRepeatInput: HTMLInputElement;
   private readonly addCustomBox: HTMLElement;
   private readonly addLabelInput: HTMLInputElement;
   private readonly addMinutesInput: HTMLInputElement;
@@ -47,6 +51,7 @@ export class SequenceEditorDialog {
   private readonly saveButton: HTMLButtonElement;
 
   private steps: SequenceStep[] = [];
+  private dragIndex: number | null = null;
   private editingId = "";
   private resolver: ((template: SequenceTemplate | null) => void) | null = null;
   private result: SequenceTemplate | null = null;
@@ -83,6 +88,9 @@ export class SequenceEditorDialog {
         (preset) =>
           `<option value="${preset.id}">${escapeHtml(preset.label)}</option>`,
       ).join("")}<option value="custom">직접 입력</option></select>${icon("chevronDown", "select-arrow")}</span></div>` +
+      `<div class="seq-field seq-field--inline seq-add__repeat"><label class="seq-field__label" for="seq-add-repeat">반복 (회)</label>` +
+      `<input class="seq-input seq-input--number" id="seq-add-repeat" type="number" inputmode="numeric" min="1" max="${MAX_SEQUENCE_REPEAT}" step="1" value="1" />` +
+      `</div>` +
       `<button type="button" class="btn btn--outline btn--small seq-add__button" id="seq-add-step">${icon("plus")}<span>단계 추가</span></button>` +
       `</div>` +
       `<div class="seq-add__custom" id="seq-add-custom" hidden>` +
@@ -111,6 +119,7 @@ export class SequenceEditorDialog {
     this.stepsList = dialog.querySelector("#seq-steps") as HTMLElement;
     this.stepsCount = dialog.querySelector("#seq-steps-count") as HTMLElement;
     this.addPresetSelect = dialog.querySelector("#seq-add-preset") as HTMLSelectElement;
+    this.addRepeatInput = dialog.querySelector("#seq-add-repeat") as HTMLInputElement;
     this.addCustomBox = dialog.querySelector("#seq-add-custom") as HTMLElement;
     this.addLabelInput = dialog.querySelector("#seq-add-label") as HTMLInputElement;
     this.addMinutesInput = dialog.querySelector("#seq-add-minutes") as HTMLInputElement;
@@ -164,7 +173,7 @@ export class SequenceEditorDialog {
     });
 
     this.addButton.addEventListener("click", () => this.addStep());
-    for (const input of [this.addLabelInput, this.addMinutesInput]) {
+    for (const input of [this.addLabelInput, this.addMinutesInput, this.addRepeatInput]) {
       input.addEventListener("input", () => {
         this.clearError(this.addError);
         input.removeAttribute("aria-invalid");
@@ -183,6 +192,66 @@ export class SequenceEditorDialog {
       else if (action === "down") this.moveStep(index, 1);
       else if (action === "remove") this.removeStep(index);
     });
+
+    // Pointer drag-and-drop reordering (the up/down buttons stay for
+    // keyboard and touch users).
+    this.stepsList.addEventListener("dragstart", (event) => {
+      const target = event.target as Element | null;
+      const li = target?.closest<HTMLElement>("[data-step-index]");
+      if (!li || this.steps.length < 2) {
+        event.preventDefault();
+        return;
+      }
+      const index = Number(li.dataset.stepIndex);
+      if (!Number.isInteger(index) || index < 0) return;
+      this.dragIndex = index;
+      li.classList.add("is-dragging");
+      if (event.dataTransfer) {
+        event.dataTransfer.effectAllowed = "move";
+        try {
+          event.dataTransfer.setData("text/plain", String(index));
+        } catch {
+          // Some engines restrict setData during synthetic events.
+        }
+      }
+    });
+    this.stepsList.addEventListener("dragover", (event) => {
+      if (this.dragIndex == null) return;
+      const target = event.target as Element | null;
+      const li = target?.closest<HTMLElement>("[data-step-index]");
+      if (!li) return;
+      event.preventDefault();
+      if (event.dataTransfer) event.dataTransfer.dropEffect = "move";
+      this.stepsList
+        .querySelectorAll<HTMLElement>(".is-drag-over")
+        .forEach((element) => element.classList.remove("is-drag-over"));
+      li.classList.add("is-drag-over");
+    });
+    this.stepsList.addEventListener("drop", (event) => {
+      if (this.dragIndex == null) return;
+      const target = event.target as Element | null;
+      const li = target?.closest<HTMLElement>("[data-step-index]");
+      if (!li) return;
+      event.preventDefault();
+      const from = this.dragIndex;
+      const to = Number(li.dataset.stepIndex);
+      this.clearDragState();
+      const next = moveStepTo(this.steps, from, to);
+      if (!next) return;
+      this.steps = next;
+      this.renderSteps(to, "remove");
+    });
+    this.stepsList.addEventListener("dragend", () => this.clearDragState());
+  }
+
+  private clearDragState(): void {
+    this.dragIndex = null;
+    this.stepsList
+      .querySelectorAll<HTMLElement>(".is-dragging, .is-drag-over")
+      .forEach((element) => {
+        element.classList.remove("is-dragging");
+        element.classList.remove("is-drag-over");
+      });
   }
 
   open(
@@ -229,6 +298,7 @@ export class SequenceEditorDialog {
     this.addPresetSelect.value = BUILT_IN_PRESETS[0]?.id ?? "presentation3";
     this.addLabelInput.value = "";
     this.addMinutesInput.value = "3";
+    this.addRepeatInput.value = "1";
     this.addKindSelect.value = "focus";
     this.syncAddCustomVisibility();
     this.updateNameMeta();
@@ -296,11 +366,14 @@ export class SequenceEditorDialog {
       .map((step, index) => {
         const kindLabel = step.kind === "break" ? "휴식" : "집중";
         const sourceLabel = step.presetId === "custom" ? "직접 입력" : "기본 프리셋";
+        const repeat = stepRepeat(step);
+        const repeatLabel = repeat > 1 ? ` · ${repeat}번 반복` : "";
         return (
-          `<li class="seq-step" data-step-index="${index}" data-step-id="${escapeHtml(step.id)}">` +
+          `<li class="seq-step" data-step-index="${index}" data-step-id="${escapeHtml(step.id)}" draggable="${this.steps.length > 1 ? "true" : "false"}">` +
+          `<span class="seq-step__handle" aria-hidden="true">${icon("grip")}</span>` +
           `<span class="seq-step__num" aria-hidden="true">${String(index + 1).padStart(2, "0")}</span>` +
           `<span class="seq-step__copy"><strong class="seq-step__label">${escapeHtml(step.label)}</strong>` +
-          `<span class="seq-step__meta">${step.minutes}분 · ${kindLabel} · ${sourceLabel}</span></span>` +
+          `<span class="seq-step__meta">${step.minutes}분 · ${kindLabel} · ${sourceLabel}${repeatLabel}</span></span>` +
           `<span class="seq-step__actions">` +
           `<button type="button" class="btn btn--icon btn--small" data-step-action="up" aria-label="${escapeHtml(step.label)} 위로 이동"${index === 0 ? " hidden" : ""}>${icon("arrowUp")}</button>` +
           `<button type="button" class="btn btn--icon btn--small" data-step-action="down" aria-label="${escapeHtml(step.label)} 아래로 이동"${index === this.steps.length - 1 ? " hidden" : ""}>${icon("arrowDown")}</button>` +
@@ -343,11 +416,29 @@ export class SequenceEditorDialog {
       return;
     }
 
+    const rawRepeat = this.addRepeatInput.value.trim();
+    const repeat = Number(rawRepeat);
+    if (
+      rawRepeat === "" ||
+      !Number.isInteger(repeat) ||
+      repeat < 1 ||
+      repeat > MAX_SEQUENCE_REPEAT
+    ) {
+      this.addRepeatInput.setAttribute("aria-invalid", "true");
+      this.showError(
+        this.addError,
+        `반복은 1~${MAX_SEQUENCE_REPEAT} 사이의 정수로 입력해 주세요.`,
+      );
+      this.addRepeatInput.focus();
+      return;
+    }
+    this.addRepeatInput.removeAttribute("aria-invalid");
+
     const presetValue = this.addPresetSelect.value;
     let step: SequenceStep | null = null;
 
     if (isBuiltInPresetId(presetValue)) {
-      step = createBuiltInSequenceStep(presetValue);
+      step = createBuiltInSequenceStep(presetValue, repeat);
     } else {
       const label = this.addLabelInput.value.trim();
       const minutes = Number(this.addMinutesInput.value.trim());
@@ -368,7 +459,7 @@ export class SequenceEditorDialog {
         this.addMinutesInput.focus();
         return;
       }
-      step = createCustomSequenceStep({ label, minutes, kind });
+      step = createCustomSequenceStep({ label, minutes, kind }, repeat);
       if (!step) {
         this.showError(this.addError, "단계를 추가하지 못했어요. 입력값을 확인해 주세요.");
         return;
@@ -379,6 +470,7 @@ export class SequenceEditorDialog {
     this.renderSteps(this.steps.length - 1, "remove");
     this.addLabelInput.value = "";
     this.addMinutesInput.value = "3";
+    this.addRepeatInput.value = "1";
     this.addKindSelect.value = "focus";
     this.clearError(this.formError);
   }

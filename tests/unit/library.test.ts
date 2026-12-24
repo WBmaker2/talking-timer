@@ -4,17 +4,25 @@ import {
   LIBRARY_EXPORT_VERSION,
   LIBRARY_IMPORT_ERROR_MESSAGES,
   MAX_LIBRARY_FILE_BYTES,
+  MAX_SHARE_CODE_LENGTH,
   buildLibraryExport,
   cloneAnnouncementOverrides,
+  decodeShareCode,
+  encodeShareCode,
+  formatImportSummary,
   getEffectiveAnnouncementTemplate,
   libraryFilename,
   mergeAnnouncementOverrides,
   parseLibraryJson,
+  parseShareCode,
   sanitizeAnnouncementOverrides,
   serializeLibraryExport,
   validateAndMergeLibraryImport,
 } from "../../src/domain/library";
+import { MAX_EXTRA_MILESTONES } from "../../src/domain/milestones";
 import { MAX_USER_SEQUENCES } from "../../src/domain/sequences";
+import { MAX_USER_PRESETS } from "../../src/domain/user-presets";
+import { DEFAULT_SETTINGS } from "../../src/storage/local";
 import type {
   AnnouncementOverrides,
   SequenceTemplate,
@@ -56,6 +64,7 @@ describe("announcement overrides", () => {
     expect(result).toEqual({
       group5: { start: "모둠 활동을 시작합니다!", finish: "정리해 주세요." },
       exam20: { start: "평가 시작" },
+      custom: { start: "무시" },
     });
   });
 
@@ -122,13 +131,41 @@ describe("library export", () => {
       exportedAt: new Date(T0).toISOString(),
       announcements: { group5: { start: "시작!" } },
       sequences: [seqA, seqB],
+      presets: [],
+      milestones: [],
     });
     expect(libraryFilename(T0)).toBe("talking-timer-library-20261224.json");
     const json = serializeLibraryExport({}, [seqA], T0);
     expect(JSON.parse(json)).toMatchObject({
       format: "talking-timer-library",
-      version: 2,
+      version: 3,
     });
+  });
+
+  it("includes presets, milestones, and settings in a full backup", () => {
+    const exported = buildLibraryExport({}, [seqA], T0, {
+      presets: [{ id: "user-abc", label: "받아쓰기", minutes: 10, kind: "focus" }],
+      milestones: [{ id: "ms-1", secondsBeforeEnd: 180, text: "3분 남았습니다." }],
+      settings: {
+        ...DEFAULT_SETTINGS,
+        theme: "dark",
+        displaySize: "large",
+      },
+    });
+    expect(exported.version).toBe(3);
+    expect(exported.presets).toHaveLength(1);
+    expect(exported.milestones).toHaveLength(1);
+    expect(exported.settings?.theme).toBe("dark");
+    expect(exported.settings?.displaySize).toBe("large");
+
+    const parsed = success(parseLibraryJson(JSON.stringify(exported), []));
+    expect(parsed.importedSettings).toBe(true);
+    expect(parsed.settings).toEqual(exported.settings);
+    expect(parsed.presets).toEqual(exported.presets);
+    expect(parsed.milestones).toEqual(exported.milestones);
+    expect(parsed.importedPresetCount).toBe(1);
+    expect(parsed.importedMilestoneCount).toBe(1);
+    expect(parsed.sourceVersion).toBe(3);
   });
 
   it("round-trips export → parse/merge", () => {
@@ -178,9 +215,26 @@ describe("library import validation", () => {
       "version",
     );
     expectError(
-      parseLibraryJson(JSON.stringify({ ...validPayload, version: 3 }), []),
+      parseLibraryJson(JSON.stringify({ ...validPayload, version: 4 }), []),
       "version",
     );
+    // Version 2 files (announcements + sequences only) are still supported.
+    const legacy = success(
+      parseLibraryJson(
+        JSON.stringify({
+          format: LIBRARY_EXPORT_FORMAT,
+          version: 2,
+          announcements: { group5: { start: "옛 파일" } },
+          sequences: [seqA],
+        }),
+        [],
+      ),
+    );
+    expect(legacy.sourceVersion).toBe(2);
+    expect(legacy.overrides).toEqual({ group5: { start: "옛 파일" } });
+    expect(legacy.presets).toEqual([]);
+    expect(legacy.milestones).toEqual([]);
+    expect(legacy.importedSettings).toBe(false);
     expectError(
       parseLibraryJson(
         JSON.stringify({ ...validPayload, announcements: {}, sequences: [] }),
@@ -326,5 +380,84 @@ describe("library import validation", () => {
     expect(result.importedSequenceCount).toBe(1);
     expect(result.sequences).toEqual([seqA]);
     expect(result.overrides).toEqual({ exam20: { finish: "새 종료" } });
+  });
+
+  it("rejects imports that would exceed preset or extra milestone limits", () => {
+    const presets = Array.from({ length: MAX_USER_PRESETS }, (_, i) => ({
+      id: `user-existing-${i}`,
+      label: `기존 ${i}`,
+      minutes: 5,
+      kind: "focus" as const,
+    }));
+    const tooManyPresets = validateAndMergeLibraryImport(
+      { ...validPayload, announcements: {}, sequences: [], presets: [{ id: "user-new", label: "새것", minutes: 3, kind: "focus" }] },
+      [],
+      presets,
+    );
+    expect(tooManyPresets).toMatchObject({ ok: false, code: "preset-limit" });
+
+    const milestones = Array.from({ length: MAX_EXTRA_MILESTONES }, (_, i) => ({
+      id: `ms-${i}`,
+      secondsBeforeEnd: 60 + i,
+      text: `${i}초 남았습니다.`,
+    }));
+    const tooManyMilestones = validateAndMergeLibraryImport(
+      { ...validPayload, announcements: {}, sequences: [], milestones: [{ id: "ms-new", secondsBeforeEnd: 30, text: "30초 남았습니다." }] },
+      [],
+      [],
+      milestones,
+    );
+    expect(tooManyMilestones).toMatchObject({ ok: false, code: "milestone-limit" });
+  });
+});
+
+describe("serverless share codes", () => {
+  it("round-trips a shared library without settings", () => {
+    const code = encodeShareCode(
+      { group5: { min1: "곧 끝나요!" } },
+      [seqA],
+      [{ id: "user-share1", label: "공유 프리셋", minutes: 7, kind: "break" }],
+      [{ id: "ms-share", secondsBeforeEnd: 120, text: "2분 남았습니다." }],
+      T0,
+    );
+    expect(code).toMatch(/^[A-Za-z0-9_-]+$/);
+    const decoded = decodeShareCode(code);
+    expect(decoded).toContain("talking-timer-library");
+    expect(decoded).not.toContain("settings");
+
+    const result = success(parseShareCode(code, []));
+    expect(result.overrides).toEqual({ group5: { min1: "곧 끝나요!" } });
+    expect(result.sequences).toEqual([seqA]);
+    expect(result.presets).toHaveLength(1);
+    expect(result.milestones).toHaveLength(1);
+    expect(result.settings).toBeUndefined();
+  });
+
+  it("rejects malformed share codes", () => {
+    expect(decodeShareCode("")).toBeNull();
+    expect(decodeShareCode("not valid code!")).toBeNull();
+    expect(decodeShareCode("a".repeat(MAX_SHARE_CODE_LENGTH + 1))).toBeNull();
+    expect(parseShareCode("!!!", [])).toMatchObject({ ok: false, code: "format" });
+    // Valid base64url that is not JSON
+    expect(parseShareCode("bm90LWpzb24", [])).toMatchObject({ ok: false, code: "json" });
+  });
+
+  it("formats a readable import confirmation summary", () => {
+    const result = success(
+      parseLibraryJson(
+        serializeLibraryExport(
+          { group5: { start: "시작" } },
+          [seqA],
+          T0,
+          { presets: [{ id: "user-a", label: "A", minutes: 3, kind: "focus" }], settings: { ...DEFAULT_SETTINGS } },
+        ),
+        [],
+      ),
+    );
+    const summary = formatImportSummary(result);
+    expect(summary).toContain("설정");
+    expect(summary).toContain("문구 1개");
+    expect(summary).toContain("나만의 프리셋 1개");
+    expect(summary).toContain("수업 리듬 1개");
   });
 });

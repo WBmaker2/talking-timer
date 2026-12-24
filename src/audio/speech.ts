@@ -3,6 +3,29 @@ import type { VoiceRate } from "../domain/types";
 export type VoiceStatus = "checking" | "ready" | "unavailable";
 
 export const KOREAN_VOICE_WAIT_MS = 700;
+/** Delay before checking whether an utterance actually started in the engine. */
+export const SPEECH_START_RETRY_MS = 650;
+
+export interface SpeakOptions {
+  /** Utterance volume, 0..1. Defaults to 1. */
+  volume?: number;
+  /**
+   * Called exactly once when the utterance ends, errors, or the fallback
+   * completion timer fires. Not called after cancel() or a newer speak().
+   */
+  onEnd?: () => void;
+}
+
+/**
+ * Conservative estimate of how long a Korean sentence takes to speak. Used
+ * only as a fallback when the engine never fires `onend` (and to know when a
+ * deferred chime should give up waiting for the voice).
+ */
+export function estimateSpeechMs(text: string, rate: number): number {
+  const chars = Math.max(1, text.length);
+  const safeRate = Number.isFinite(rate) && rate > 0 ? rate : 1;
+  return Math.min(15_000, Math.max(1_500, Math.round(1_200 + (chars * 170) / safeRate)));
+}
 
 function getSpeechSynthesis(): SpeechSynthesis | null {
   if (typeof window === "undefined") return null;
@@ -62,6 +85,11 @@ export class SpeechService {
   private timer: ReturnType<typeof setTimeout> | null = null;
   private voiceSignature = "";
   private readonly onVoicesChanged = (): void => this.refreshVoices();
+
+  private pendingToken = 0;
+  private speakToken = 0;
+  private completeTimer: ReturnType<typeof setTimeout> | null = null;
+  private retryTimer: ReturnType<typeof setTimeout> | null = null;
 
   constructor(private readonly waitMs: number = KOREAN_VOICE_WAIT_MS) {
     this.synth = getSpeechSynthesis();
@@ -151,6 +179,22 @@ export class SpeechService {
     }
   }
 
+  private clearSpeechTimers(): void {
+    if (this.completeTimer != null) {
+      clearTimeout(this.completeTimer);
+      this.completeTimer = null;
+    }
+    if (this.retryTimer != null) {
+      clearTimeout(this.retryTimer);
+      this.retryTimer = null;
+    }
+  }
+
+  private clearPending(): void {
+    this.clearSpeechTimers();
+    this.pendingToken = 0;
+  }
+
   private voiceListSignature(voices: readonly SpeechSynthesisVoice[]): string {
     return voices
       .map(
@@ -179,12 +223,15 @@ export class SpeechService {
 
   /**
    * Speaks exactly one sentence. The previous sentence is cancelled first so
-   * announcements never queue up or overlap.
+   * announcements never queue up or overlap. The optional `onEnd` callback is
+   * invoked once when the sentence finishes (or on error/fallback) and is used
+   * to duck the focus sound and defer the chime until after the voice.
    */
   speak(
     text: string,
     rate: VoiceRate,
     preferredVoiceURI: string | null = null,
+    options: SpeakOptions = {},
   ): boolean {
     if (!this.synth || !text) return false;
     this.refreshVoices();
@@ -203,22 +250,81 @@ export class SpeechService {
       return false;
     }
 
+    // Drop any previous completion (and its chime callback) before speaking.
+    this.clearPending();
+    const token = ++this.speakToken;
+
     try {
       this.synth.cancel();
       const utterance = new UtteranceCtor(text);
       utterance.lang = "ko-KR";
       utterance.rate = rate;
       utterance.pitch = 1.0;
-      utterance.volume = 1.0;
+      const requestedVolume = options.volume;
+      utterance.volume =
+        typeof requestedVolume === "number" && Number.isFinite(requestedVolume)
+          ? Math.min(1, Math.max(0, requestedVolume))
+          : 1.0;
       utterance.voice = voice;
+
+      let finished = false;
+      let started = false;
+      const finish = (invoke: boolean): void => {
+        if (finished) return;
+        finished = true;
+        const isCurrent = this.pendingToken === token;
+        if (isCurrent) {
+          this.clearSpeechTimers();
+          this.pendingToken = 0;
+        }
+        if (invoke && isCurrent) options.onEnd?.();
+      };
+
+      this.pendingToken = token;
+
+      utterance.onstart = () => {
+        started = true;
+      };
+      utterance.onend = () => finish(true);
+      utterance.onerror = () => finish(true);
+
+      // Fallback: some engines never fire onend (or silently drop the
+      // utterance). The chime/ducking callback still runs after this.
+      this.completeTimer = setTimeout(() => {
+        this.completeTimer = null;
+        finish(true);
+      }, estimateSpeechMs(text, rate) + 400);
+
+      // Chrome can drop an utterance right after cancel(); if it never
+      // started and the engine reports idle (real browsers expose booleans,
+      // test stubs leave them undefined), retry once.
+      this.retryTimer = setTimeout(() => {
+        this.retryTimer = null;
+        if (finished || started || this.pendingToken !== token) return;
+        const synth = this.synth as (SpeechSynthesis & {
+          speaking?: boolean;
+          pending?: boolean;
+        }) | null;
+        if (!synth || synth.speaking !== false || synth.pending !== false) return;
+        try {
+          synth.cancel();
+          synth.speak(utterance);
+        } catch {
+          finish(true);
+        }
+      }, SPEECH_START_RETRY_MS);
+
       this.synth.speak(utterance);
       return true;
     } catch {
+      if (this.pendingToken === token) this.clearPending();
       return false;
     }
   }
 
   cancel(): void {
+    this.clearPending();
+    this.speakToken += 1;
     if (!this.synth) return;
     try {
       this.synth.cancel();

@@ -1,5 +1,5 @@
 export const APP_VERSION: string =
-  typeof __APP_VERSION__ === "string" ? __APP_VERSION__ : "2.0.0-dev";
+  typeof __APP_VERSION__ === "string" ? __APP_VERSION__ : "3.0.0-dev";
 
 export const APP_URL: string =
   typeof __APP_URL__ === "string"

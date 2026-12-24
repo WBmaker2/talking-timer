@@ -161,4 +161,42 @@ test.describe("자동 접근성 검사 (axe, WCAG 2.0/2.1/2.2 A·AA)", () => {
     );
     await analyze(page);
   });
+
+  test("v3 화면: 나만의 프리셋·알림 시점·프리셋 편집 모달·화면 잠금", async ({ page }) => {
+    await preparePage(page, { speech: "ko", audio: false, clock: true });
+    await seedSettings(page, { wakeLock: false });
+    await page.addInitScript(() => {
+      if (localStorage.getItem("talking-timer:v2:presets")) return;
+      localStorage.setItem(
+        "talking-timer:v2:presets",
+        JSON.stringify([
+          { id: "user-a11y", label: "받아쓰기", minutes: 10, kind: "focus" },
+        ]),
+      );
+      localStorage.setItem(
+        "talking-timer:v2:milestones",
+        JSON.stringify([
+          { id: "ms-a11y", secondsBeforeEnd: 180, text: "3분 남았습니다." },
+        ]),
+      );
+    });
+    await page.goto("/#/settings");
+    await expect(page.locator("#user-preset-list")).toContainText("받아쓰기");
+    await expect(page.locator("#milestone-list")).toContainText("3분 전");
+    await analyze(page);
+
+    await page.locator("#new-preset-btn").click();
+    const editor = page.locator("dialog.preset-editor-dialog");
+    await expect(editor).toBeVisible();
+    await analyze(page);
+    await editor.locator("#preset-cancel").click();
+    await expect(editor).toBeHidden();
+
+    await page.getByRole("button", { name: "뒤로" }).click();
+    await page.getByRole("button", { name: "모둠 5분 시작" }).click();
+    await expect(page.locator("#timer-time")).toHaveText("05:00");
+    await page.locator("#lock-screen-btn").click();
+    await expect(page.locator("#lock-overlay")).toBeVisible();
+    await analyze(page);
+  });
 });

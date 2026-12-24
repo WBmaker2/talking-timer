@@ -3,24 +3,34 @@ import { APP_URL, APP_VERSION } from "../app/version";
 import {
   LIBRARY_IMPORT_ERROR_MESSAGES,
   MAX_LIBRARY_FILE_BYTES,
+  formatImportSummary,
   getEffectiveAnnouncementTemplate,
 } from "../domain/library";
+import {
+  MAX_EXTRA_MILESTONES,
+  defaultMilestoneText,
+  formatMilestoneOffset,
+} from "../domain/milestones";
 import {
   BUILT_IN_PRESETS,
   MAX_ANNOUNCEMENT_LENGTH,
   fillAnnouncement,
   getBuiltInPreset,
-  isBuiltInPresetId,
+  getDefaultAnnouncementTemplate,
+  isPresetId,
 } from "../domain/presets";
+import { MAX_USER_PRESETS } from "../domain/user-presets";
 import type {
   AnnouncementField,
-  BuiltInPresetId,
+  PresetId,
   Settings,
+  UserPreset,
 } from "../domain/types";
 import type { ConfirmDialog } from "./confirm-dialog";
 import { escapeHtml } from "./html";
 import { icon } from "./icons";
 import { VOICE_UNAVAILABLE_TEXT, voiceNoticeMarkup } from "./partials";
+import { PresetEditorDialog } from "./preset-editor";
 
 interface Option {
   value: string;
@@ -60,6 +70,75 @@ const AUTO_RETURN_OPTIONS: readonly Option[] = [
   { value: "10", label: "10초" },
   { value: "30", label: "30초" },
 ];
+
+const DISPLAY_SIZE_OPTIONS: readonly Option[] = [
+  { value: "normal", label: "기본" },
+  { value: "large", label: "크게 (숫자·자막)" },
+];
+
+const SEQUENCE_TRANSITION_OPTIONS: readonly Option[] = [
+  { value: "0", label: "수동 (직접 시작)" },
+  { value: "3", label: "3초 (기본)" },
+  { value: "5", label: "5초" },
+  { value: "10", label: "10초" },
+];
+
+interface AnnouncementFieldConfig {
+  field: AnnouncementField;
+  label: string;
+  helpHtml: string;
+}
+
+const ANNOUNCEMENT_FIELDS: readonly AnnouncementFieldConfig[] = [
+  {
+    field: "start",
+    label: "시작 문구",
+    helpHtml:
+      "비워 둘 수 없어요. <code>{분}</code>을 넣으면 프리셋 시간이 한국어 수사로 바뀌어요. 예: <code>{분}분 뒤에 시작합니다.</code> → <code>오분 뒤에 시작합니다.</code>",
+  },
+  {
+    field: "min5",
+    label: "5분 전 문구",
+    helpHtml: "전체 시간이 8분을 넘을 때만 안내해요. <code>{분}</code> 변수를 쓸 수 있어요.",
+  },
+  {
+    field: "min1",
+    label: "1분 전 문구",
+    helpHtml: "전체 시간이 1분 30초를 넘을 때만 안내해요. <code>{분}</code> 변수를 쓸 수 있어요.",
+  },
+  {
+    field: "sec10",
+    label: "10초 전 문구",
+    helpHtml: "설정에서 10초 전 안내를 켰을 때만 안내해요. <code>{분}</code> 변수를 쓸 수 있어요.",
+  },
+  {
+    field: "finish",
+    label: "종료 문구",
+    helpHtml: "<code>{분}</code> 변수를 사용할 수 있고, 60자까지 입력할 수 있어요.",
+  },
+];
+
+const RANGE_KEYS = ["focusVolume", "speechVolume", "chimeVolume"] as const;
+type RangeKey = (typeof RANGE_KEYS)[number];
+
+function fieldFromInputId(id: string): AnnouncementField | null {
+  const match = /^announcement-(start|min5|min1|sec10|finish)$/.exec(id);
+  return match ? (match[1] as AnnouncementField) : null;
+}
+
+function announcementFieldMarkup(config: AnnouncementFieldConfig): string {
+  const { field, label, helpHtml } = config;
+  const id = `announcement-${field}`;
+  return (
+    `<div class="ann-field">` +
+    `<div class="ann-field__head"><label class="setting-label" for="${id}">${label}</label><span class="char-count" id="${id}-count">0/${MAX_ANNOUNCEMENT_LENGTH}</span></div>` +
+    `<input class="seq-input" id="${id}" type="text" maxlength="${MAX_ANNOUNCEMENT_LENGTH}" autocomplete="off" spellcheck="false" aria-describedby="${id}-help ${id}-preview ${id}-error" />` +
+    `<p class="field-help" id="${id}-help">${helpHtml}</p>` +
+    `<p class="announcement-preview" id="${id}-preview"></p>` +
+    `<p class="field-error" id="${id}-error" role="alert" hidden></p>` +
+    `</div>`
+  );
+}
 
 export interface SettingsViewActions {
   openUpdateLog: (opener?: HTMLElement) => void;
@@ -132,7 +211,7 @@ function selectRow(
 }
 
 function rangeRow(
-  key: keyof Settings,
+  key: RangeKey,
   label: string,
   description: string,
   value: number,
@@ -161,9 +240,14 @@ function previewButton(id: string, label: string, iconName: Parameters<typeof ic
 export class SettingsView {
   private readonly abort = new AbortController();
   private readonly unsubscribers: Array<() => void> = [];
+  private readonly presetEditor = new PresetEditorDialog();
 
-  private selectedAnnouncementPreset: BuiltInPresetId = "presentation3";
+  private selectedAnnouncementPreset: PresetId = "presentation3";
   private voiceSignature = "";
+  private settingsSignature = "";
+  private presetSignature = "";
+  private milestoneSignature = "";
+  private shareLink = "";
 
   constructor(
     private readonly app: TalkingTimerApp,
@@ -176,6 +260,8 @@ export class SettingsView {
     this.refreshFromSettings();
     this.syncVoiceOptions(true);
     this.loadAnnouncementFields();
+    this.renderPresetsList();
+    this.renderMilestones();
     this.syncVoiceWarnings();
     this.syncAppInfo();
 
@@ -188,6 +274,7 @@ export class SettingsView {
       this.app.on("state", () => {
         this.syncVoiceWarnings();
         this.syncAppInfo();
+        this.syncFromState();
       }),
     );
   }
@@ -235,6 +322,7 @@ export class SettingsView {
       `<div class="settings-section__head"><span class="section-index" aria-hidden="true">01</span><h2 id="settings-voice-title">음성 안내</h2></div>` +
       toggleRow("voiceEnabled", "음성 안내", "시작·중간·종료 안내를 한국어 음성으로 읽어요.", s.voiceEnabled) +
       selectRow("voiceRate", "음성 속도", "빠르거나 느리게 듣고 싶을 때 조절해요.", VOICE_RATE_OPTIONS, String(s.voiceRate)) +
+      rangeRow("speechVolume", "음성 볼륨", "안내 음성의 크기를 조절해요. 기기 볼륨과 함께 적용돼요.", s.speechVolume) +
       `<div class="setting-row" id="voice-picker-row">` +
       `<div class="setting-copy"><label class="setting-label" for="set-preferredVoice">한국어 음성</label>` +
       `<p class="setting-desc" id="desc-preferredVoice">기기에 저장된 음성을 고르면 오프라인에서도 안정적이에요. 선택한 음성이 없어지면 자동으로 다른 한국어 음성을 써요.</p></div>` +
@@ -253,9 +341,10 @@ export class SettingsView {
       `<div class="settings-section__head"><span class="section-index" aria-hidden="true">02</span><h2 id="settings-sound-title">소리</h2></div>` +
       toggleRow("chimeEnabled", "종료 차임", "타이머가 끝날 때 차임을 재생해요.", s.chimeEnabled) +
       selectRow("chimePattern", "차임 패턴", "종료 차임을 두 번 또는 세 번 울려요. TTS가 없는 기기에서는 세 번이 구분에 도움이 돼요.", CHIME_PATTERN_OPTIONS, s.chimePattern) +
+      rangeRow("chimeVolume", "차임 볼륨", "종료 차임의 크기를 조절해요.", s.chimeVolume) +
       `<div class="settings-inline-actions">${previewButton("preview-chime-btn", "차임 미리 듣기", "volume")}</div>` +
       selectRow("focusSound", "집중 소리", "타이머가 실행되는 동안에만 들려요. 기본은 무음이에요.", FOCUS_SOUND_OPTIONS, s.focusSound) +
-      rangeRow("focusVolume", "집중 소리 볼륨", "0%는 소리가 나지 않고 100%는 가장 크게 들려요.", s.focusVolume) +
+      rangeRow("focusVolume", "집중 소리 볼륨", "0%는 소리가 나지 않고 100%는 가장 크게 들려요. 음성 안내가 나가는 동안에는 잠시 작아져요.", s.focusVolume) +
       `<div class="settings-inline-actions">${previewButton("preview-focus-btn", "집중 소리 미리 듣기", "waves")}</div>` +
       `<p class="help-note">미리 듣기는 소리를 확인하기 위한 버튼이며, 시험 모드에서도 직접 누르면 들을 수 있어요. 집중 소리 미리 듣기는 4초 동안 재생돼요.</p>` +
       `</section>` +
@@ -264,10 +353,14 @@ export class SettingsView {
       `<section class="settings-section" aria-labelledby="settings-screen-title">` +
       `<div class="settings-section__head"><span class="section-index" aria-hidden="true">03</span><h2 id="settings-screen-title">화면과 접근성</h2></div>` +
       selectRow("theme", "화면 테마", "밝게, 어둡게, 고대비, 칠판 중에서 골라요.", THEME_OPTIONS, s.theme) +
+      toggleRow("followSystemTheme", "시스템 테마 따르기", "기기의 밝게/어둡게 설정에 맞춰 화면 테마를 자동으로 바꿔요. 위에서 고른 테마는 이 옵션을 끄면 적용돼요.", s.followSystemTheme) +
+      selectRow("displaySize", "글자 크기", "타이머 숫자와 자막을 더 크게 볼 수 있어요.", DISPLAY_SIZE_OPTIONS, s.displaySize) +
       toggleRow("reducedMotion", "모션 줄이기", "진행 막대와 배너 움직임을 최소화해요. 기기의 ‘동작 줄이기’ 설정도 함께 반영돼요.", s.reducedMotion) +
       toggleRow("examMode", "시험 모드", "음성·차임·집중 소리를 모두 끄고 큰 숫자와 자막만으로 진행해요. 시험 중 실수로 소리가 켜지지 않아요.", s.examMode) +
       toggleRow("fullscreenOnStart", "시작할 때 전체 화면", "타이머나 수업 리듬을 시작할 때 전체 화면으로 전환해요. 지원하지 않는 브라우저에서는 동작하지 않아요.", s.fullscreenOnStart) +
       selectRow("autoReturnSeconds", "종료 후 자동 홈 복귀", "타이머나 수업 리듬이 완전히 끝난 뒤 정해진 시간이 지나면 홈으로 돌아가요.", AUTO_RETURN_OPTIONS, String(s.autoReturnSeconds)) +
+      selectRow("sequenceTransitionSeconds", "수업 리듬 다음 단계 대기", "단계가 끝난 뒤 다음 단계를 자동으로 시작하기까지 기다리는 시간이에요. ‘수동’은 ‘바로 시작’을 누를 때까지 기다려요.", SEQUENCE_TRANSITION_OPTIONS, String(s.sequenceTransitionSeconds)) +
+      toggleRow("notifyOnFinish", "백그라운드 종료 알림", "탭이 숨겨진 동안 타이머가 끝나면 브라우저 알림으로 알려줘요. 켤 때 알림 권한을 물어봐요.", s.notifyOnFinish) +
       toggleRow(
         "wakeLock",
         "화면 자동 꺼짐 방지",
@@ -277,49 +370,72 @@ export class SettingsView {
       ) +
       `</section>` +
 
-      // 04 Announcements & sharing
+      // 04 User presets
+      `<section class="settings-section" aria-labelledby="settings-presets-title">` +
+      `<div class="settings-section__head"><span class="section-index" aria-hidden="true">04</span><h2 id="settings-presets-title">나만의 프리셋</h2></div>` +
+      `<p class="setting-desc" id="desc-user-presets">자주 쓰는 시간을 이름과 함께 저장해 홈 화면 타일로 바로 시작해요. 문구는 ‘문구와 공유’의 사용자 지정 문구를 함께 써요.</p>` +
+      `<div class="preset-manager">` +
+      `<div class="preset-manager__head">` +
+      `<button type="button" class="btn btn--outline btn--small" id="new-preset-btn">${icon("plus")}<span>새 프리셋 만들기</span></button>` +
+      `<p class="preset-manager__count" id="user-preset-count">내 프리셋 0/${MAX_USER_PRESETS}</p>` +
+      `</div>` +
+      `<ul class="preset-manager__list" id="user-preset-list" aria-describedby="desc-user-presets"></ul>` +
+      `<p class="seq-empty" id="user-preset-empty">아직 만든 프리셋이 없어요. ‘새 프리셋 만들기’로 첫 프리셋을 추가해 보세요.</p>` +
+      `</div>` +
+      `</section>` +
+
+      // 05 Announcements & sharing
       `<section class="settings-section" aria-labelledby="settings-share-title">` +
-      `<div class="settings-section__head"><span class="section-index" aria-hidden="true">04</span><h2 id="settings-share-title">문구와 공유</h2></div>` +
+      `<div class="settings-section__head"><span class="section-index" aria-hidden="true">05</span><h2 id="settings-share-title">문구와 공유</h2></div>` +
       `<div class="setting-row">` +
       `<div class="setting-copy"><label class="setting-label" for="announcement-preset-select">편집할 프리셋</label>` +
-      `<p class="setting-desc" id="desc-announcement-preset">기본 프리셋 5종의 시작·종료 문구를 바꿀 수 있어요. 1분 전·5분 전·10초 전 문구는 그대로 유지돼요.</p></div>` +
+      `<p class="setting-desc" id="desc-announcement-preset">기본 프리셋 5종과 사용자 지정 타이머의 시작·5분 전·1분 전·10초 전·종료 문구를 바꿀 수 있어요.</p></div>` +
       `<div class="setting-control"><span class="select-wrap"><select id="announcement-preset-select" aria-describedby="desc-announcement-preset">${BUILT_IN_PRESETS.map(
         (preset) =>
           `<option value="${preset.id}">${escapeHtml(preset.label)}</option>`,
-      ).join("")}</select>${icon("chevronDown", "select-arrow")}</span></div>` +
+      ).join("")}<option value="custom">사용자 지정 (내 프리셋 공용)</option></select>${icon("chevronDown", "select-arrow")}</span></div>` +
       `</div>` +
       `<div class="announcement-editor">` +
-      `<div class="ann-field">` +
-      `<div class="ann-field__head"><label class="setting-label" for="announcement-start">시작 문구</label><span class="char-count" id="announcement-start-count">0/${MAX_ANNOUNCEMENT_LENGTH}</span></div>` +
-      `<input class="seq-input" id="announcement-start" type="text" maxlength="${MAX_ANNOUNCEMENT_LENGTH}" autocomplete="off" spellcheck="false" aria-describedby="announcement-start-help announcement-start-preview announcement-start-error" />` +
-      `<p class="field-help" id="announcement-start-help">비워 둘 수 없어요. <code>{분}</code>을 넣으면 프리셋 시간이 한국어 수사로 바뀌어요. 예: <code>{분}분 뒤에 시작합니다.</code> → <code>오분 뒤에 시작합니다.</code></p>` +
-      `<p class="announcement-preview" id="announcement-start-preview"></p>` +
-      `<p class="field-error" id="announcement-start-error" role="alert" hidden></p>` +
-      `</div>` +
-      `<div class="ann-field">` +
-      `<div class="ann-field__head"><label class="setting-label" for="announcement-finish">종료 문구</label><span class="char-count" id="announcement-finish-count">0/${MAX_ANNOUNCEMENT_LENGTH}</span></div>` +
-      `<input class="seq-input" id="announcement-finish" type="text" maxlength="${MAX_ANNOUNCEMENT_LENGTH}" autocomplete="off" spellcheck="false" aria-describedby="announcement-finish-help announcement-finish-preview announcement-finish-error" />` +
-      `<p class="field-help" id="announcement-finish-help"><code>{분}</code> 변수를 사용할 수 있고, 60자까지 입력할 수 있어요.</p>` +
-      `<p class="announcement-preview" id="announcement-finish-preview"></p>` +
-      `<p class="field-error" id="announcement-finish-error" role="alert" hidden></p>` +
-      `</div>` +
+      ANNOUNCEMENT_FIELDS.map(announcementFieldMarkup).join("") +
       `<div class="settings-inline-actions announcement-editor__actions">` +
       `<button type="button" class="btn btn--outline btn--small" id="announcement-reset-btn">${icon("restart")}<span>기본 문구로</span></button>` +
       `<span class="settings-save-status" id="announcement-status" role="status"></span>` +
       `</div>` +
       `</div>` +
+      `<div class="milestone-block">` +
+      `<h3 class="settings-subtitle" id="milestone-title">추가 알림 시점</h3>` +
+      `<p class="setting-desc" id="milestone-desc">정해 둔 남은 시간이 되면 문구를 안내해요. 최대 ${MAX_EXTRA_MILESTONES}개까지 추가할 수 있어요.</p>` +
+      `<ul class="milestone-list" id="milestone-list"></ul>` +
+      `<p class="seq-empty" id="milestone-empty">아직 추가한 알림 시점이 없어요.</p>` +
+      `<div class="milestone-add-row">` +
+      `<div class="seq-field seq-field--inline"><label class="seq-field__label" for="milestone-amount">남은 시간</label>` +
+      `<input class="seq-input seq-input--number" id="milestone-amount" type="number" inputmode="numeric" min="1" max="60" step="1" value="3" aria-describedby="milestone-error" /></div>` +
+      `<div class="seq-field seq-field--inline"><label class="seq-field__label" for="milestone-unit">단위</label>` +
+      `<span class="select-wrap"><select id="milestone-unit"><option value="min">분 전</option><option value="sec">초 전</option></select>${icon("chevronDown", "select-arrow")}</span></div>` +
+      `<div class="seq-field milestone-add-row__text"><label class="seq-field__label" for="milestone-text">안내 문구 (비우면 기본 문구)</label>` +
+      `<input class="seq-input" id="milestone-text" type="text" maxlength="${MAX_ANNOUNCEMENT_LENGTH}" autocomplete="off" placeholder="예: 3분 남았습니다. 마무리하세요." /></div>` +
+      `<button type="button" class="btn btn--outline btn--small" id="milestone-add-btn">${icon("plus")}<span>알림 시점 추가</span></button>` +
+      `</div>` +
+      `<p class="field-error" id="milestone-error" role="alert" hidden></p>` +
+      `</div>` +
       `<div class="library-actions">` +
       `<button type="button" class="btn btn--outline" id="export-library-btn">${icon("download")}<span>JSON 내보내기</span></button>` +
       `<button type="button" class="btn btn--outline" id="import-library-btn">${icon("upload")}<span>JSON 가져오기</span></button>` +
+      `<button type="button" class="btn btn--outline" id="share-link-btn">${icon("link")}<span>공유 링크 만들기</span></button>` +
       `<input type="file" id="import-library-input" accept=".json,application/json" hidden />` +
       `</div>` +
+      `<div class="share-link-row" id="share-link-row" hidden>` +
+      `<label class="sr-only" for="share-link-output">공유 링크</label>` +
+      `<input class="seq-input" id="share-link-output" type="text" readonly />` +
+      `<button type="button" class="btn btn--outline btn--small" id="copy-share-link-btn">${icon("copy")}<span>복사</span></button>` +
+      `</div>` +
       `<p class="settings-message" id="library-message" role="status" hidden></p>` +
-      `<p class="help-note">JSON에는 바꾼 문구와 내가 만든 수업 리듬만 담겨요. 파일은 이 기기에서만 만들어지고 서버로 전송되지 않아요.</p>` +
+      `<p class="help-note">JSON에는 설정, 바꾼 문구, 나만의 프리셋, 추가 알림 시점, 내가 만든 수업 리듬이 담겨요. 공유 링크에는 설정을 뺀 나머지가 담기며, 링크의 내용은 주소에만 들어가 서버로 전송되지 않아요.</p>` +
       `</section>` +
 
-      // 05 App info
+      // 06 App info
       `<section class="settings-section" aria-labelledby="settings-app-title">` +
-      `<div class="settings-section__head"><span class="section-index" aria-hidden="true">05</span><h2 id="settings-app-title">앱 정보</h2></div>` +
+      `<div class="settings-section__head"><span class="section-index" aria-hidden="true">06</span><h2 id="settings-app-title">앱 정보</h2></div>` +
       `<dl class="app-info">` +
       `<div class="app-info__row"><dt>버전</dt><dd id="app-version">v${escapeHtml(APP_VERSION)}</dd></div>` +
       `<div class="app-info__row"><dt>배포 주소</dt><dd><a class="app-link" href="${escapeHtml(APP_URL)}" target="_blank" rel="noopener noreferrer">${escapeHtml(APP_URL)}</a></dd></div>` +
@@ -328,6 +444,7 @@ export class SettingsView {
       `<div class="app-info__row"><dt>화면 자동 꺼짐 방지</dt><dd id="app-wake-support">확인 중</dd></div>` +
       `<div class="app-info__row"><dt>전체 화면</dt><dd id="app-fullscreen-support">확인 중</dd></div>` +
       `<div class="app-info__row"><dt>오프라인 저장</dt><dd id="app-offline-support">확인 중</dd></div>` +
+      `<div class="app-info__row"><dt>브라우저 알림</dt><dd id="app-notify-support">확인 중</dd></div>` +
       `</dl>` +
       `<div class="app-install">` +
       `<h3 class="app-install__title">홈 화면에 설치</h3>` +
@@ -364,12 +481,9 @@ export class SettingsView {
       (event) => {
         const target = event.target;
         if (target instanceof HTMLInputElement) {
-          if (target.id === "announcement-start") {
-            this.commitAnnouncementField("start");
-            return;
-          }
-          if (target.id === "announcement-finish") {
-            this.commitAnnouncementField("finish");
+          const announcementField = fieldFromInputId(target.id);
+          if (announcementField) {
+            this.commitAnnouncementField(announcementField);
             return;
           }
           if (target.type === "range") {
@@ -378,6 +492,10 @@ export class SettingsView {
           }
           if (target.type === "file") {
             void this.handleImportFile(target);
+            return;
+          }
+          if (target.id === "set-notifyOnFinish") {
+            void this.applyNotifyToggle(target);
             return;
           }
           if (target.type === "checkbox") {
@@ -393,7 +511,7 @@ export class SettingsView {
             return;
           }
           if (target.id === "announcement-preset-select") {
-            if (isBuiltInPresetId(target.value)) {
+            if (isPresetId(target.value)) {
               this.selectedAnnouncementPreset = target.value;
               this.loadAnnouncementFields();
             }
@@ -414,8 +532,9 @@ export class SettingsView {
           this.applyRange(target);
           return;
         }
-        if (target.id === "announcement-start" || target.id === "announcement-finish") {
-          this.onAnnouncementInput(target.id === "announcement-start" ? "start" : "finish");
+        const announcementField = fieldFromInputId(target.id);
+        if (announcementField) {
+          this.onAnnouncementInput(announcementField);
         }
       },
       { signal },
@@ -447,6 +566,60 @@ export class SettingsView {
       { signal },
     );
 
+    this.q<HTMLButtonElement>("#new-preset-btn").addEventListener(
+      "click",
+      (event) => {
+        void this.openPresetEditor("create", null, event.currentTarget as HTMLElement);
+      },
+      { signal },
+    );
+    this.q<HTMLElement>("#user-preset-list").addEventListener(
+      "click",
+      (event) => {
+        const target = event.target as Element | null;
+        const button = target?.closest<HTMLButtonElement>("[data-preset-action]");
+        const row = button?.closest<HTMLElement>("[data-user-preset-row]");
+        const id = row?.dataset.userPresetRow;
+        if (!button || !row || !id) return;
+        const action = button.dataset.presetAction;
+        const preset = this.app.userPresets.find((item) => item.id === id);
+        if (!preset) return;
+        if (action === "up") {
+          this.app.moveUserPreset(id, -1);
+          this.renderPresetsList();
+          this.focusPresetAction(id, "up");
+        } else if (action === "down") {
+          this.app.moveUserPreset(id, 1);
+          this.renderPresetsList();
+          this.focusPresetAction(id, "down");
+        } else if (action === "edit") {
+          void this.openPresetEditor("edit", preset, button);
+        } else if (action === "remove") {
+          void this.confirmDeletePreset(preset, button);
+        }
+      },
+      { signal },
+    );
+
+    this.q<HTMLButtonElement>("#milestone-add-btn").addEventListener(
+      "click",
+      () => this.addMilestoneFromForm(),
+      { signal },
+    );
+    this.q<HTMLElement>("#milestone-list").addEventListener(
+      "click",
+      (event) => {
+        const target = event.target as Element | null;
+        const button = target?.closest<HTMLButtonElement>("[data-milestone-remove]");
+        const id = button?.dataset.milestoneRemove;
+        if (!id) return;
+        this.app.removeExtraMilestone(id);
+        this.renderMilestones();
+        this.q<HTMLButtonElement>("#milestone-add-btn").focus();
+      },
+      { signal },
+    );
+
     this.q<HTMLButtonElement>("#export-library-btn").addEventListener(
       "click",
       () => this.exportLibrary(),
@@ -455,6 +628,18 @@ export class SettingsView {
     this.q<HTMLButtonElement>("#import-library-btn").addEventListener(
       "click",
       () => this.q<HTMLInputElement>("#import-library-input").click(),
+      { signal },
+    );
+    this.q<HTMLButtonElement>("#share-link-btn").addEventListener(
+      "click",
+      () => this.createShareLinkUi(),
+      { signal },
+    );
+    this.q<HTMLButtonElement>("#copy-share-link-btn").addEventListener(
+      "click",
+      () => {
+        void this.copyShareLink();
+      },
       { signal },
     );
 
@@ -518,6 +703,9 @@ export class SettingsView {
       case "fullscreenOnStart":
         this.app.updateSettings({ fullscreenOnStart: input.checked });
         break;
+      case "followSystemTheme":
+        this.app.updateSettings({ followSystemTheme: input.checked });
+        break;
       case "wakeLock":
         this.app.updateSettings({ wakeLock: input.checked });
         break;
@@ -525,6 +713,22 @@ export class SettingsView {
         return;
     }
     this.syncToggleLabels();
+  }
+
+  private async applyNotifyToggle(input: HTMLInputElement): Promise<void> {
+    if (!input.checked) {
+      this.app.updateSettings({ notifyOnFinish: false });
+      this.syncToggleLabels();
+      return;
+    }
+    const ok = await this.app.enableFinishNotification();
+    if (!ok) {
+      input.checked = false;
+    } else {
+      input.checked = true;
+    }
+    this.syncToggleLabels();
+    this.syncAppInfo();
   }
 
   private applySelect(select: HTMLSelectElement): void {
@@ -548,9 +752,21 @@ export class SettingsView {
       case "theme":
         this.app.updateSettings({ theme: select.value as Settings["theme"] });
         break;
+      case "displaySize":
+        this.app.updateSettings({
+          displaySize: select.value as Settings["displaySize"],
+        });
+        break;
       case "autoReturnSeconds":
         this.app.updateSettings({
           autoReturnSeconds: Number(select.value) as Settings["autoReturnSeconds"],
+        });
+        break;
+      case "sequenceTransitionSeconds":
+        this.app.updateSettings({
+          sequenceTransitionSeconds: Number(
+            select.value,
+          ) as Settings["sequenceTransitionSeconds"],
         });
         break;
       default:
@@ -559,18 +775,19 @@ export class SettingsView {
   }
 
   private applyRange(input: HTMLInputElement): void {
-    if (input.dataset.setting !== "focusVolume") return;
+    const key = input.dataset.setting as RangeKey | undefined;
+    if (!key || !(RANGE_KEYS as readonly string[]).includes(key)) return;
     const raw = Number(input.value);
     const value = Number.isFinite(raw)
       ? Math.min(100, Math.max(0, Math.round(raw)))
       : 0;
     const output = this.container.querySelector<HTMLOutputElement>(
-      "#output-focusVolume",
+      `#output-${key}`,
     );
     if (output) output.textContent = `${value}%`;
     input.setAttribute("aria-valuetext", `${value}퍼센트`);
-    if (value !== this.app.settings.focusVolume) {
-      this.app.updateSettings({ focusVolume: value });
+    if (value !== this.app.settings[key]) {
+      this.app.updateSettings({ [key]: value } as Partial<Settings>);
     }
   }
 
@@ -587,6 +804,7 @@ export class SettingsView {
 
   private refreshFromSettings(): void {
     const s = this.app.settings;
+    this.settingsSignature = JSON.stringify(s);
     this.container
       .querySelectorAll<HTMLInputElement>('input[type="checkbox"][data-setting]')
       .forEach((input) => {
@@ -599,19 +817,198 @@ export class SettingsView {
         const key = select.dataset.setting as keyof Settings | undefined;
         if (key) select.value = String(s[key]);
       });
-    const range = this.container.querySelector<HTMLInputElement>(
-      "#set-focusVolume",
-    );
-    const output = this.container.querySelector<HTMLOutputElement>(
-      "#output-focusVolume",
-    );
-    if (range) {
-      range.value = String(s.focusVolume);
-      range.setAttribute("aria-valuetext", `${s.focusVolume}퍼센트`);
+    for (const key of RANGE_KEYS) {
+      const range = this.container.querySelector<HTMLInputElement>(`#set-${key}`);
+      const output = this.container.querySelector<HTMLOutputElement>(`#output-${key}`);
+      if (range) {
+        range.value = String(s[key]);
+        range.setAttribute("aria-valuetext", `${s[key]}퍼센트`);
+      }
+      if (output) output.textContent = `${s[key]}%`;
     }
-    if (output) output.textContent = `${s.focusVolume}%`;
     this.syncToggleLabels();
     this.syncVoiceOptions(true);
+  }
+
+  private syncFromState(): void {
+    const settingsJson = JSON.stringify(this.app.settings);
+    if (settingsJson !== this.settingsSignature) {
+      this.refreshFromSettings();
+    }
+    const presetJson = JSON.stringify(this.app.userPresets);
+    if (presetJson !== this.presetSignature) {
+      this.renderPresetsList();
+    }
+    const milestoneJson = JSON.stringify(this.app.extraMilestones);
+    if (milestoneJson !== this.milestoneSignature) {
+      this.renderMilestones();
+    }
+  }
+
+  /* ---------------------------------------------------------------------- */
+  /* User presets                                                           */
+  /* ---------------------------------------------------------------------- */
+
+  private renderPresetsList(): void {
+    this.presetSignature = JSON.stringify(this.app.userPresets);
+    const list = this.q<HTMLElement>("#user-preset-list");
+    const empty = this.q<HTMLElement>("#user-preset-empty");
+    const count = this.q<HTMLElement>("#user-preset-count");
+    const presets = this.app.userPresets;
+    count.textContent = `내 프리셋 ${presets.length}/${MAX_USER_PRESETS}`;
+    empty.hidden = presets.length > 0;
+    list.innerHTML = presets
+      .map((preset, index) => {
+        const label = escapeHtml(preset.label);
+        const kindLabel = preset.kind === "break" ? "휴식" : "집중";
+        return (
+          `<li class="preset-row" data-user-preset-row="${escapeHtml(preset.id)}">` +
+          `<span class="preset-row__copy"><strong class="preset-row__label">${label}</strong>` +
+          `<span class="preset-row__meta">${preset.minutes}분 · ${kindLabel}</span></span>` +
+          `<span class="preset-row__actions">` +
+          `<button type="button" class="btn btn--icon btn--small" data-preset-action="up" aria-label="${label} 위로 이동"${index === 0 ? " hidden" : ""}>${icon("arrowUp")}</button>` +
+          `<button type="button" class="btn btn--icon btn--small" data-preset-action="down" aria-label="${label} 아래로 이동"${index === presets.length - 1 ? " hidden" : ""}>${icon("arrowDown")}</button>` +
+          `<button type="button" class="btn btn--icon btn--small" data-preset-action="edit" aria-label="${label} 편집">${icon("edit")}</button>` +
+          `<button type="button" class="btn btn--icon btn--small" data-preset-action="remove" aria-label="${label} 삭제">${icon("trash")}</button>` +
+          `</span></li>`
+        );
+      })
+      .join("");
+  }
+
+  private focusPresetAction(id: string, action: "up" | "down" | "edit" | "remove"): void {
+    const row = this.container.querySelector<HTMLElement>(
+      `[data-user-preset-row="${CSS.escape(id)}"]`,
+    );
+    if (!row) return;
+    const order: readonly string[] =
+      action === "up" ? ["up", "down", "edit", "remove"] : [action, "up", "down", "edit", "remove"];
+    for (const name of order) {
+      const button = row.querySelector<HTMLButtonElement>(
+        `[data-preset-action="${name}"]:not([hidden])`,
+      );
+      if (button) {
+        button.focus();
+        return;
+      }
+    }
+  }
+
+  private async openPresetEditor(
+    mode: "create" | "edit",
+    preset: UserPreset | null,
+    opener?: HTMLElement,
+  ): Promise<void> {
+    const result = await this.presetEditor.open(
+      { mode, ...(preset ? { preset } : {}) },
+      opener,
+    );
+    if (!result) return;
+    const saved = this.app.saveUserPreset(result);
+    if (!saved) return;
+    this.renderPresetsList();
+    this.focusPresetAction(saved.id, "edit");
+  }
+
+  private async confirmDeletePreset(
+    preset: UserPreset,
+    opener?: HTMLElement,
+  ): Promise<void> {
+    const confirmed = await this.confirmDialog.open(
+      {
+        title: "프리셋을 삭제할까요?",
+        message: `“${preset.label}” 프리셋을 삭제합니다. 홈 화면 타일도 사라져요.`,
+        confirmLabel: "삭제",
+        cancelLabel: "취소",
+        tone: "danger",
+      },
+      opener,
+    );
+    if (!confirmed) return;
+    this.app.deleteUserPreset(preset.id);
+    this.renderPresetsList();
+    this.q<HTMLButtonElement>("#new-preset-btn").focus();
+  }
+
+  /* ---------------------------------------------------------------------- */
+  /* Extra milestones                                                       */
+  /* ---------------------------------------------------------------------- */
+
+  private renderMilestones(): void {
+    this.milestoneSignature = JSON.stringify(this.app.extraMilestones);
+    const list = this.q<HTMLElement>("#milestone-list");
+    const empty = this.q<HTMLElement>("#milestone-empty");
+    const milestones = this.app.extraMilestones;
+    empty.hidden = milestones.length > 0;
+    list.innerHTML = milestones
+      .map((milestone) => {
+        const offset = formatMilestoneOffset(milestone.secondsBeforeEnd);
+        return (
+          `<li class="milestone-row" data-milestone-id="${escapeHtml(milestone.id)}">` +
+          `<span class="milestone-row__copy"><strong class="milestone-row__offset">${escapeHtml(offset)}</strong>` +
+          `<span class="milestone-row__text">${escapeHtml(milestone.text)}</span></span>` +
+          `<button type="button" class="btn btn--icon btn--small" data-milestone-remove="${escapeHtml(milestone.id)}" aria-label="${escapeHtml(offset)} 알림 삭제">${icon("trash")}</button>` +
+          `</li>`
+        );
+      })
+      .join("");
+  }
+
+  private setMilestoneError(message: string): void {
+    const error = this.q<HTMLElement>("#milestone-error");
+    error.textContent = message;
+    error.hidden = message.length === 0;
+  }
+
+  private addMilestoneFromForm(): void {
+    this.setMilestoneError("");
+    const amountInput = this.q<HTMLInputElement>("#milestone-amount");
+    const unitSelect = this.q<HTMLSelectElement>("#milestone-unit");
+    const textInput = this.q<HTMLInputElement>("#milestone-text");
+
+    if (this.app.extraMilestones.length >= MAX_EXTRA_MILESTONES) {
+      this.setMilestoneError(
+        `추가 알림 시점은 최대 ${MAX_EXTRA_MILESTONES}개까지 저장할 수 있어요.`,
+      );
+      return;
+    }
+
+    const amount = Number(amountInput.value.trim());
+    const unit = unitSelect.value === "sec" ? "sec" : "min";
+    const seconds = unit === "min" ? amount * 60 : amount;
+    if (
+      amountInput.value.trim() === "" ||
+      !Number.isInteger(amount) ||
+      !Number.isInteger(seconds) ||
+      seconds < 5 ||
+      seconds > 3600
+    ) {
+      amountInput.setAttribute("aria-invalid", "true");
+      this.setMilestoneError("알림 시점은 5초에서 60분 사이로 정해 주세요.");
+      amountInput.focus();
+      return;
+    }
+    amountInput.removeAttribute("aria-invalid");
+
+    const text = textInput.value.trim() || defaultMilestoneText(seconds);
+    if (text.length > MAX_ANNOUNCEMENT_LENGTH) {
+      textInput.setAttribute("aria-invalid", "true");
+      this.setMilestoneError("안내 문구는 60자까지 입력할 수 있어요.");
+      textInput.focus();
+      return;
+    }
+
+    const added = this.app.addExtraMilestone({ secondsBeforeEnd: seconds, text });
+    if (!added) {
+      this.setMilestoneError(
+        `추가 알림 시점은 최대 ${MAX_EXTRA_MILESTONES}개까지 저장할 수 있어요.`,
+      );
+      return;
+    }
+    textInput.value = "";
+    textInput.removeAttribute("aria-invalid");
+    textInput.focus();
+    this.renderMilestones();
   }
 
   /* ---------------------------------------------------------------------- */
@@ -651,15 +1048,11 @@ export class SettingsView {
   /* ---------------------------------------------------------------------- */
 
   private getAnnouncementInput(field: AnnouncementField): HTMLInputElement {
-    return this.q<HTMLInputElement>(
-      field === "start" ? "#announcement-start" : "#announcement-finish",
-    );
+    return this.q<HTMLInputElement>(`#announcement-${field}`);
   }
 
   private getAnnouncementError(field: AnnouncementField): HTMLElement {
-    return this.q(
-      field === "start" ? "#announcement-start-error" : "#announcement-finish-error",
-    );
+    return this.q(`#announcement-${field}-error`);
   }
 
   private setAnnouncementStatus(text: string): void {
@@ -674,10 +1067,16 @@ export class SettingsView {
     input.removeAttribute("aria-invalid");
   }
 
+  private previewMinutes(): number {
+    return this.selectedAnnouncementPreset === "custom"
+      ? this.app.settings.customMinutes
+      : getBuiltInPreset(this.selectedAnnouncementPreset).minutes;
+  }
+
   private loadAnnouncementFields(): void {
     const select = this.q<HTMLSelectElement>("#announcement-preset-select");
     select.value = this.selectedAnnouncementPreset;
-    for (const field of ["start", "finish"] as const) {
+    for (const { field } of ANNOUNCEMENT_FIELDS) {
       const input = this.getAnnouncementInput(field);
       input.value = getEffectiveAnnouncementTemplate(
         this.selectedAnnouncementPreset,
@@ -697,23 +1096,19 @@ export class SettingsView {
   }
 
   private updateAnnouncementMeta(field: AnnouncementField): void {
-    const preset = getBuiltInPreset(this.selectedAnnouncementPreset);
     const input = this.getAnnouncementInput(field);
-    const count = this.q(
-      field === "start" ? "#announcement-start-count" : "#announcement-finish-count",
-    );
-    const preview = this.q(
-      field === "start" ? "#announcement-start-preview" : "#announcement-finish-preview",
-    );
+    const count = this.q(`#announcement-${field}-count`);
+    const preview = this.q(`#announcement-${field}-preview`);
     count.textContent = `${input.value.length}/${MAX_ANNOUNCEMENT_LENGTH}`;
-    const template = input.value.trim() || preset.announcements[field];
-    const resolved = fillAnnouncement(template, preset.minutes);
+    const template =
+      input.value.trim() ||
+      getDefaultAnnouncementTemplate(this.selectedAnnouncementPreset, field);
+    const resolved = fillAnnouncement(template, this.previewMinutes());
     preview.textContent = `미리보기: “${resolved}”`;
   }
 
   private commitAnnouncementField(field: AnnouncementField): void {
     const presetId = this.selectedAnnouncementPreset;
-    const preset = getBuiltInPreset(presetId);
     const input = this.getAnnouncementInput(field);
     const errorEl = this.getAnnouncementError(field);
     const trimmed = input.value.trim();
@@ -742,7 +1137,7 @@ export class SettingsView {
       return;
     }
 
-    const defaultTemplate = preset.announcements[field];
+    const defaultTemplate = getDefaultAnnouncementTemplate(presetId, field);
     const valueToSave = trimmed === defaultTemplate ? null : trimmed;
     const saved = this.app.setAnnouncementField(presetId, field, valueToSave);
     if (!saved) {
@@ -762,7 +1157,7 @@ export class SettingsView {
   }
 
   /* ---------------------------------------------------------------------- */
-  /* Library export / import                                                */
+  /* Library export / import / share                                        */
   /* ---------------------------------------------------------------------- */
 
   private exportLibrary(): void {
@@ -785,6 +1180,49 @@ export class SettingsView {
     element.textContent = message;
     element.hidden = message.length === 0;
     element.classList.toggle("settings-message--error", isError);
+  }
+
+  private createShareLinkUi(): void {
+    const link = this.app.createShareLink();
+    this.shareLink = link;
+    const row = this.q<HTMLElement>("#share-link-row");
+    const output = this.q<HTMLInputElement>("#share-link-output");
+    output.value = link;
+    row.hidden = false;
+    if (link.length > 4000) {
+      this.setLibraryMessage(
+        "공유 링크가 길어 일부 앱에서 잘릴 수 있어요. 큰 자료는 JSON 내보내기를 권장해요.",
+        false,
+      );
+    } else {
+      this.setLibraryMessage(
+        "공유 링크를 만들었어요. 복사해서 다른 선생님께 전달해 보세요.",
+        false,
+      );
+    }
+    output.focus();
+    output.select();
+  }
+
+  private async copyShareLink(): Promise<void> {
+    const output = this.q<HTMLInputElement>("#share-link-output");
+    const link = this.shareLink || output.value;
+    if (!link) return;
+    try {
+      if (navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(link);
+        this.setLibraryMessage("링크를 복사했어요.", false);
+        return;
+      }
+    } catch {
+      // Fall through to manual selection.
+    }
+    output.focus();
+    output.select();
+    this.setLibraryMessage(
+      "링크를 길게 눌러 직접 복사해 주세요.",
+      false,
+    );
   }
 
   private async handleImportFile(input: HTMLInputElement): Promise<void> {
@@ -812,17 +1250,10 @@ export class SettingsView {
       return;
     }
 
-    const parts: string[] = [];
-    if (result.importedAnnouncementCount > 0) {
-      parts.push(`문구 ${result.importedAnnouncementCount}개`);
-    }
-    if (result.importedSequenceCount > 0) {
-      parts.push(`수업 리듬 ${result.importedSequenceCount}개`);
-    }
     const confirmed = await this.confirmDialog.open(
       {
         title: "가져올까요?",
-        message: `${parts.join(", ")}를 가져옵니다. 같은 문구는 덮어쓰고, 같은 ID의 수업 리듬은 바꿔요.`,
+        message: formatImportSummary(result),
         confirmLabel: "가져오기",
         cancelLabel: "취소",
         tone: "primary",
@@ -833,6 +1264,10 @@ export class SettingsView {
 
     this.app.applyLibraryImport(result);
     this.loadAnnouncementFields();
+    this.refreshFromSettings();
+    this.renderPresetsList();
+    this.renderMilestones();
+    this.syncAppInfo();
     this.setAnnouncementStatus("가져온 문구를 반영했어요.");
     this.setLibraryMessage("가져왔어요.", false);
   }
@@ -861,6 +1296,14 @@ export class SettingsView {
     this.q("#app-offline-support").textContent = app.offlineSupported
       ? "지원됨"
       : "지원되지 않음";
+    this.q("#app-notify-support").textContent =
+      typeof Notification === "undefined"
+        ? "지원되지 않음"
+        : Notification.permission === "granted"
+          ? "지원됨 (권한 허용됨)"
+          : Notification.permission === "denied"
+            ? "지원됨 (권한 차단됨)"
+            : "지원됨 (권한 필요)";
 
     const installButton = this.q<HTMLButtonElement>("#install-app-btn");
     const installHelp = this.q("#install-help");
@@ -890,7 +1333,7 @@ export class SettingsView {
       {
         title: "설정을 처음 값으로 되돌릴까요?",
         message:
-          "음성, 소리, 화면 설정이 기본값으로 돌아가요. 편집한 문구와 수업 리듬은 그대로 남아요.",
+          "음성, 소리, 화면 설정이 기본값으로 돌아가요. 편집한 문구와 수업 리듬, 나만의 프리셋, 추가 알림 시점은 그대로 남아요.",
         confirmLabel: "되돌리기",
         cancelLabel: "취소",
         tone: "danger",

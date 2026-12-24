@@ -1,5 +1,6 @@
 import "./styles/main.css";
 import { TalkingTimerApp } from "./app/store";
+import { formatImportSummary } from "./domain/library";
 import {
   initServiceWorkerUpdates,
   type ServiceWorkerUpdateApi,
@@ -33,6 +34,7 @@ if (!root) throw new Error("Missing #app root element.");
 const bootParams = new URLSearchParams(window.location.search);
 const bootPreset = bootParams.get("preset");
 const bootView = bootParams.get("view");
+const bootShare = bootParams.get("share");
 
 root.innerHTML =
   `<div id="view-root" class="view-root"></div>` +
@@ -132,6 +134,32 @@ if (initialView && typeof initialView.publicShowSequences === "function") {
 }
 app.afterMount();
 installShortcuts(app, { confirmDialog, openShortcutHelp });
+
+// Serverless share link (?share=...): validate, confirm, then import and
+// re-render so new presets/rhythms appear immediately.
+async function handleBootShare(code: string): Promise<void> {
+  const result = app.previewShareImport(code);
+  if (!result.ok) {
+    toast.show(result.message);
+    return;
+  }
+  const confirmed = await confirmDialog.open(
+    {
+      title: "공유 링크를 가져올까요?",
+      message: formatImportSummary(result),
+      confirmLabel: "가져오기",
+      cancelLabel: "취소",
+      tone: "primary",
+    },
+    document.getElementById("main-content"),
+  );
+  if (!confirmed) return;
+  app.applyLibraryImport(result);
+  renderRoute();
+}
+if (bootShare) {
+  void handleBootShare(bootShare);
+}
 
 // The skip link targets <main id="main-content">. Because the app uses hash
 // routes, intercept the click so "#main-content" never becomes a route.

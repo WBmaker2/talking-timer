@@ -1,11 +1,15 @@
 import {
+  announcementMinutes,
   customTimerLabel,
+  fillAnnouncement,
   resolveAnnouncements,
 } from "./presets";
+import { EXTRA_MILESTONE_MARGIN_MS, milestoneFiredId } from "./milestones";
 import type {
   ActiveTimer,
   AnnouncementOverrides,
   CustomPreset,
+  ExtraMilestone,
   Milestone,
   PresetId,
   Settings,
@@ -46,9 +50,14 @@ export function normalizeMinutes(minutes: number): number {
   return Math.min(MAX_MINUTES, Math.max(MIN_MINUTES, Math.trunc(minutes)));
 }
 
-export function canonicalFired(fired: Iterable<Milestone>): Milestone[] {
+/** Base milestones first in canonical order, then any extra milestone ids. */
+export function canonicalFired(fired: Iterable<string>): string[] {
   const set = new Set(fired);
-  return MILESTONE_ORDER.filter((milestone) => set.has(milestone));
+  const base = MILESTONE_ORDER.filter((milestone) => set.has(milestone));
+  const extras = [...set]
+    .filter((entry) => !(MILESTONE_ORDER as readonly string[]).includes(entry))
+    .sort();
+  return [...base, ...extras];
 }
 
 export function remainingMs(timer: ActiveTimer, now: number): number {
@@ -175,31 +184,148 @@ export function canAddMinute(timer: ActiveTimer): boolean {
   );
 }
 
-export function addOneMinute(timer: ActiveTimer, now: number): ActiveTimer {
-  if (!canAddMinute(timer)) return timer;
+/**
+ * Extends a running or paused timer by whole minutes, capped at 180 minutes
+ * total (only the remaining capacity is added when the cap is near).
+ * `extraMilestones` are re-armed when the new remaining time goes back above
+ * their threshold so the teacher hears them again.
+ */
+export function addMinutes(
+  timer: ActiveTimer,
+  now: number,
+  minutes: number,
+  extraMilestones: readonly ExtraMilestone[] = [],
+): ActiveTimer {
+  if (minutes <= 0 || !Number.isInteger(minutes)) return timer;
+  if (timer.status !== "running" && timer.status !== "paused") return timer;
+  const capacity = MAX_PLANNED_MS - timer.plannedMs;
+  const addedMs = Math.min(minutes * MINUTE_MS, capacity);
+  if (addedMs <= 0) return timer;
 
-  const plannedMs = timer.plannedMs + MINUTE_MS;
+  const plannedMs = timer.plannedMs + addedMs;
   const fired = new Set(timer.fired);
   let next: ActiveTimer;
   let newRemaining: number;
 
   if (timer.status === "running") {
     if (timer.endsAt == null) return timer;
-    const endsAt = timer.endsAt + MINUTE_MS;
+    const endsAt = timer.endsAt + addedMs;
     newRemaining = Math.max(0, endsAt - now);
     next = { ...timer, plannedMs, endsAt };
   } else {
-    const remaining = Math.max(0, timer.remainingMs ?? 0) + MINUTE_MS;
+    const remaining = Math.max(0, timer.remainingMs ?? 0) + addedMs;
     newRemaining = remaining;
     next = { ...timer, plannedMs, remainingMs: remaining };
   }
 
-  // Allow the 1-minute (and 5-minute) guidance to be spoken once more if the
-  // extension puts the timer back above its threshold.
+  // Allow guidance to be spoken once more if the extension puts the timer
+  // back above its threshold.
   if (newRemaining > MIN1_MS) fired.delete("min1");
   if (newRemaining > MIN5_MS) fired.delete("min5");
+  for (const extra of extraMilestones) {
+    if (newRemaining > extra.secondsBeforeEnd * 1000) {
+      fired.delete(milestoneFiredId(extra.id));
+    }
+  }
 
-  return { ...next, fired: canonicalFired(fired) };
+  const stats = timer.stats ?? { extendedMs: 0, reducedMs: 0 };
+  return {
+    ...next,
+    fired: canonicalFired(fired),
+    stats: { extendedMs: stats.extendedMs + addedMs, reducedMs: stats.reducedMs },
+  };
+}
+
+export function addOneMinute(
+  timer: ActiveTimer,
+  now: number,
+  extraMilestones: readonly ExtraMilestone[] = [],
+): ActiveTimer {
+  return addMinutes(timer, now, 1, extraMilestones);
+}
+
+/**
+ * Cuts up to one minute from the remaining time without changing plannedMs.
+ * Threshold notices that are now in the past are marked as fired so cutting
+ * time never triggers a stale "1분 남았습니다" style announcement. When the
+ * remaining time reaches zero the timer ends immediately (endsAt = now, or a
+ * zero paused remainder that finishes on resume).
+ */
+export function subtractMinute(
+  timer: ActiveTimer,
+  now: number,
+  extraMilestones: readonly ExtraMilestone[] = [],
+): ActiveTimer {
+  if (timer.status !== "running" && timer.status !== "paused") return timer;
+  const remaining = remainingMs(timer, now);
+  if (remaining <= 0) return timer;
+  const cut = Math.min(MINUTE_MS, remaining);
+  const newRemaining = remaining - cut;
+
+  // Strictly past a threshold: landing exactly on one (for example 2:00 → 1:00)
+  // still lets the normal announcement fire on the next tick.
+  const fired = new Set(timer.fired);
+  if (timer.plannedMs > 8 * MINUTE_MS && newRemaining < MIN5_MS) fired.add("min5");
+  if (timer.plannedMs > 90_000 && newRemaining < MIN1_MS) fired.add("min1");
+  if (timer.plannedMs > 20_000 && newRemaining < SEC10_MS) fired.add("sec10");
+  for (const extra of extraMilestones) {
+    const atMs = extra.secondsBeforeEnd * 1000;
+    if (
+      timer.plannedMs > atMs + EXTRA_MILESTONE_MARGIN_MS &&
+      newRemaining < atMs
+    ) {
+      fired.add(milestoneFiredId(extra.id));
+    }
+  }
+
+  const stats = timer.stats ?? { extendedMs: 0, reducedMs: 0 };
+  const nextStats = { extendedMs: stats.extendedMs, reducedMs: stats.reducedMs + cut };
+
+  if (timer.status === "running") {
+    if (timer.endsAt == null) return timer;
+    return {
+      ...timer,
+      endsAt: newRemaining <= 0 ? now : timer.endsAt - cut,
+      fired: canonicalFired(fired),
+      stats: nextStats,
+    };
+  }
+
+  return {
+    ...timer,
+    remainingMs: newRemaining,
+    fired: canonicalFired(fired),
+    stats: nextStats,
+  };
+}
+
+/**
+ * Finish-screen extension for a single timer: starts a fresh running session
+ * of `minutes` from now, keeping the preset identity. The start sentence is
+ * skipped (fired = ["start"]); the caller announces "N분 더 드립니다.".
+ */
+export function extendAfterFinish(
+  timer: ActiveTimer,
+  minutes: number,
+  now: number,
+): ActiveTimer {
+  if (timer.status !== "finished" || timer.sequence) return timer;
+  if (!Number.isInteger(minutes) || minutes < 1 || minutes > 10) return timer;
+  const plannedMs = Math.min(MAX_PLANNED_MS, minutes * MINUTE_MS);
+  const next: ActiveTimer = {
+    presetId: timer.presetId,
+    label: timer.label,
+    kind: timer.kind,
+    status: "running",
+    plannedMs,
+    startedAt: now,
+    endsAt: now + plannedMs,
+    remainingMs: null,
+    finishedAt: null,
+    fired: ["start"],
+  };
+  if (timer.userPresetId) next.userPresetId = timer.userPresetId;
+  return next;
 }
 
 export function resetTimer(): null {
@@ -226,18 +352,27 @@ function announcementText(
   return announcements[milestone];
 }
 
+interface DueCandidate {
+  key: string;
+  /** Negative threshold in ms: smaller means closer to the finish. */
+  rank: number;
+  text: string;
+}
+
 /**
  * Pure milestone evaluation for one tick.
  *
  * `speak` contains the sentences announced on this tick. It does not know
  * about mute or TTS availability; the app decides whether audio is played, but
- * always shows the returned sentence as a caption.
+ * always shows the returned sentence as a caption. Extra milestones (arbitrary
+ * "N분 전" points) are evaluated alongside the base milestones.
  */
 export function dueAnnouncements(
   timer: ActiveTimer,
   settings: Settings,
   now: number,
   overrides?: AnnouncementOverrides,
+  extraMilestones: readonly ExtraMilestone[] = [],
 ): DueAnnouncementsResult {
   if (timer.status !== "running" || timer.endsAt == null) {
     return { next: timer, speak: [], chime: false };
@@ -245,16 +380,26 @@ export function dueAnnouncements(
 
   const remaining = Math.max(0, timer.endsAt - now);
   const fired = new Set(timer.fired);
-  const due: Milestone[] = [];
+  const due: DueCandidate[] = [];
 
-  if (!fired.has("start")) due.push("start");
+  if (!fired.has("start")) {
+    due.push({
+      key: "start",
+      rank: Number.NEGATIVE_INFINITY,
+      text: announcementText(timer.presetId, timer.plannedMs, "start", overrides),
+    });
+  }
   if (
     !fired.has("min5") &&
     settings.announce5 &&
     timer.plannedMs > 8 * MINUTE_MS &&
     remaining <= MIN5_MS
   ) {
-    due.push("min5");
+    due.push({
+      key: "min5",
+      rank: -MIN5_MS,
+      text: announcementText(timer.presetId, timer.plannedMs, "min5", overrides),
+    });
   }
   if (
     !fired.has("min1") &&
@@ -262,7 +407,11 @@ export function dueAnnouncements(
     timer.plannedMs > 90_000 &&
     remaining <= MIN1_MS
   ) {
-    due.push("min1");
+    due.push({
+      key: "min1",
+      rank: -MIN1_MS,
+      text: announcementText(timer.presetId, timer.plannedMs, "min1", overrides),
+    });
   }
   if (
     !fired.has("sec10") &&
@@ -270,42 +419,63 @@ export function dueAnnouncements(
     timer.plannedMs > 20_000 &&
     remaining <= SEC10_MS
   ) {
-    due.push("sec10");
+    due.push({
+      key: "sec10",
+      rank: -SEC10_MS,
+      text: announcementText(timer.presetId, timer.plannedMs, "sec10", overrides),
+    });
+  }
+  for (const extra of extraMilestones) {
+    const key = milestoneFiredId(extra.id);
+    if (fired.has(key)) continue;
+    const atMs = extra.secondsBeforeEnd * 1000;
+    if (timer.plannedMs > atMs + EXTRA_MILESTONE_MARGIN_MS && remaining <= atMs) {
+      due.push({
+        key,
+        rank: -atMs,
+        text: fillAnnouncement(
+          extra.text,
+          announcementMinutes(timer.presetId, timer.plannedMs),
+        ),
+      });
+    }
   }
 
   const reachedEnd = remaining <= 0;
   if (reachedEnd && fired.has("finish")) {
     // Repair a damaged saved timer that is still "running" after its finish
     // milestone was already consumed. Never announce anything late.
-    for (const milestone of due) fired.add(milestone);
+    for (const candidate of due) fired.add(candidate.key);
     const repaired: ActiveTimer = {
       ...finishTimer(timer),
       fired: canonicalFired(fired),
     };
     return { next: repaired, speak: [], chime: false };
   }
-  if (reachedEnd) due.push("finish");
+  if (reachedEnd) {
+    due.push({
+      key: "finish",
+      rank: 0,
+      text: announcementText(timer.presetId, timer.plannedMs, "finish", overrides),
+    });
+  }
 
   if (due.length === 0) {
     return { next: timer, speak: [], chime: false };
   }
 
-  for (const milestone of due) fired.add(milestone);
+  for (const candidate of due) fired.add(candidate.key);
 
   // If several milestones became due while the tab was asleep, only the most
   // recent one is announced; the milestones it skipped stay marked as fired.
-  const latest = due[due.length - 1] as Milestone;
-  const finishing = latest === "finish";
+  const ordered = due.slice().sort((a, b) => a.rank - b.rank);
+  const latest = ordered[ordered.length - 1] as DueCandidate;
+  const finishing = latest.key === "finish";
 
   let next: ActiveTimer = { ...timer, fired: canonicalFired(fired) };
   if (finishing) next = finishTimer(next);
 
-  const text = announcementText(
-    timer.presetId,
-    timer.plannedMs,
-    latest,
-    overrides,
-  );
+  const text = latest.text;
   return {
     next,
     speak: text ? [text] : [],

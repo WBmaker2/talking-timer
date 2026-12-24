@@ -57,14 +57,21 @@ export const test = base.extend({
 
 export { expect };
 
-/** Stubs Web Speech API so tests can assert exactly what would be spoken. */
+/**
+ * Stubs Web Speech API so tests can assert exactly what would be spoken.
+ * By default each utterance fires `onend` synchronously (like an instant
+ * speech engine) so chimes deferred until after speech still fire at the
+ * expected moment. Pass `autoEnd = false` and call `endLastSpeech(page)` to
+ * control when the sentence finishes.
+ */
 export async function installSpeechStub(
   page: Page,
   mode: SpeechMode = "ko",
   localService = true,
+  autoEnd = true,
 ): Promise<void> {
   await page.addInitScript(
-    ({ speechMode, isLocal }) => {
+    ({ speechMode, isLocal, autoEndSpeech }) => {
       const w = window as any;
       const state: {
         spoken: string[];
@@ -80,6 +87,17 @@ export async function installSpeechStub(
         } | null;
       } = { spoken: [], cancels: [], last: null };
       w.__speech = state;
+      const runtime: { lastUtterance: { onend?: ((event: unknown) => void) | null } | null } = {
+        lastUtterance: null,
+      };
+      w.__speechRuntime = runtime;
+      w.__endLastSpeech = () => {
+        const utterance = runtime.lastUtterance;
+        runtime.lastUtterance = null;
+        if (utterance && typeof utterance.onend === "function") {
+          utterance.onend({ type: "end" });
+        }
+      };
 
       const define = (key: string, value: unknown): void => {
         try {
@@ -143,6 +161,11 @@ export async function installSpeechStub(
             voice: utterance.voice?.name ?? null,
             voiceURI: utterance.voice?.voiceURI ?? null,
           };
+          runtime.lastUtterance = utterance;
+          if (autoEndSpeech && typeof utterance.onend === "function") {
+            runtime.lastUtterance = null;
+            utterance.onend({ type: "end" });
+          }
         },
         cancel: () => {
           state.cancels.push(Date.now());
@@ -165,6 +188,9 @@ export async function installSpeechStub(
         pitch = 1;
         volume = 1;
         voice: unknown = null;
+        onstart: ((event: unknown) => void) | null = null;
+        onend: ((event: unknown) => void) | null = null;
+        onerror: ((event: unknown) => void) | null = null;
         constructor(text = "") {
           this.text = text;
         }
@@ -173,8 +199,15 @@ export async function installSpeechStub(
       define("speechSynthesis", synth);
       define("SpeechSynthesisUtterance", FakeUtterance);
     },
-    { speechMode: mode, isLocal: localService },
+    { speechMode: mode, isLocal: localService, autoEndSpeech: autoEnd },
   );
+}
+
+/** Finishes the most recent utterance (only useful with autoEnd disabled). */
+export async function endLastSpeech(page: Page): Promise<void> {
+  await page.evaluate(() => {
+    (window as any).__endLastSpeech?.();
+  });
 }
 
 /** Counts Web Audio source/oscillator starts without changing real audio. */
@@ -236,6 +269,8 @@ export async function installAudioSpy(page: Page): Promise<void> {
 export interface PrepareOptions {
   speech?: SpeechMode | null;
   localService?: boolean;
+  /** Whether the speech stub fires onend synchronously (default true). */
+  speechAutoEnd?: boolean;
   audio?: boolean;
   clock?: boolean;
 }
@@ -250,6 +285,7 @@ export async function preparePage(
       page,
       options.speech ?? "ko",
       options.localService ?? true,
+      options.speechAutoEnd ?? true,
     );
   }
   if (options.audio ?? true) {

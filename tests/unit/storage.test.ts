@@ -56,6 +56,8 @@ describe("storage keys and settings validation", () => {
       recent: "talking-timer:v2:recent",
       announcements: "talking-timer:v2:announcements",
       sequences: "talking-timer:v2:sequences",
+      presets: "talking-timer:v2:presets",
+      milestones: "talking-timer:v2:milestones",
     });
     expect(LEGACY_V1_KEYS).toEqual({
       settings: "talking-timer:v1:settings",
@@ -81,18 +83,24 @@ describe("storage keys and settings validation", () => {
       voiceEnabled: false,
       voiceRate: 0.8,
       preferredVoiceURI: "ko-local-1",
+      speechVolume: 80,
       announce5: false,
       announce1: false,
       announce10: true,
       chimeEnabled: false,
       chimePattern: "triple",
+      chimeVolume: 60,
       focusSound: "rain",
       focusVolume: 65,
       theme: "chalkboard",
+      followSystemTheme: true,
+      displaySize: "large",
       reducedMotion: true,
       examMode: true,
       fullscreenOnStart: true,
       autoReturnSeconds: 30,
+      sequenceTransitionSeconds: 5,
+      notifyOnFinish: true,
       wakeLock: false,
       customMinutes: 45,
     });
@@ -100,18 +108,24 @@ describe("storage keys and settings validation", () => {
       voiceEnabled: false,
       voiceRate: 0.8,
       preferredVoiceURI: "ko-local-1",
+      speechVolume: 80,
       announce5: false,
       announce1: false,
       announce10: true,
       chimeEnabled: false,
       chimePattern: "triple",
+      chimeVolume: 60,
       focusSound: "rain",
       focusVolume: 65,
       theme: "chalkboard",
+      followSystemTheme: true,
+      displaySize: "large",
       reducedMotion: true,
       examMode: true,
       fullscreenOnStart: true,
       autoReturnSeconds: 30,
+      sequenceTransitionSeconds: 5,
+      notifyOnFinish: true,
       wakeLock: false,
       customMinutes: 45,
     });
@@ -134,6 +148,12 @@ describe("storage keys and settings validation", () => {
       autoReturnSeconds: 15,
       wakeLock: undefined,
       customMinutes: 0,
+      speechVolume: 120,
+      chimeVolume: -5,
+      followSystemTheme: "yes",
+      displaySize: "huge",
+      sequenceTransitionSeconds: 7,
+      notifyOnFinish: 1,
     });
     expect(bad).toEqual(DEFAULT_SETTINGS);
 
@@ -159,6 +179,13 @@ describe("storage keys and settings validation", () => {
     expect(sanitizeSettings({ focusSound: "none" }).focusSound).toBe("none");
     expect(sanitizeSettings({ theme: "light" }).theme).toBe("light");
     expect(sanitizeSettings({ theme: "dark" }).theme).toBe("dark");
+    expect(sanitizeSettings({ speechVolume: 0 }).speechVolume).toBe(0);
+    expect(sanitizeSettings({ chimeVolume: 100 }).chimeVolume).toBe(100);
+    expect(sanitizeSettings({ displaySize: "large" }).displaySize).toBe("large");
+    expect(sanitizeSettings({ sequenceTransitionSeconds: 0 }).sequenceTransitionSeconds).toBe(0);
+    expect(sanitizeSettings({ sequenceTransitionSeconds: 10 }).sequenceTransitionSeconds).toBe(10);
+    expect(sanitizeSettings({ followSystemTheme: true }).followSystemTheme).toBe(true);
+    expect(sanitizeSettings({ notifyOnFinish: true }).notifyOnFinish).toBe(true);
   });
 
   it("round-trips settings through storage", () => {

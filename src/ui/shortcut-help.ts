@@ -10,6 +10,9 @@ const SHORTCUTS: readonly ShortcutRow[] = [
   { keys: ["T"], label: "남은 시간 듣기 (타이머 화면)" },
   { keys: ["R"], label: "그만두기 확인 (타이머) · 홈으로 (종료 후)" },
   { keys: ["+", "="], label: "1분 연장 (타이머)" },
+  { keys: ["-"], label: "1분 줄이기 (타이머)" },
+  { keys: ["]"], label: "다음 단계 건너뛰기 (수업 리듬)" },
+  { keys: ["["], label: "이전 단계로 돌아가기 (수업 리듬)" },
   { keys: ["N"], label: "다음 프리셋으로 포커스 이동 (홈)" },
   { keys: ["F"], label: "전체 화면 켜기/끄기" },
   { keys: ["M"], label: "음소거 켜기/끄기 (시험 모드에서는 안내만 표시)" },
@@ -48,7 +51,7 @@ export class ShortcutHelpDialog {
       `<p class="modal__message" id="shortcut-dialog-desc">입력칸에 포커스가 있거나 대화상자가 열려 있으면 단축키는 동작하지 않아요.</p></div>` +
       `<button type="button" class="btn btn--icon shortcut-dialog__x" aria-label="키보드 단축키 닫기">${icon("close")}</button>` +
       `</header>` +
-      `<div class="shortcut-dialog__body" role="list" aria-label="단축키 목록">${tableMarkup()}</div>` +
+      `<div class="shortcut-dialog__body" role="list" aria-label="단축키 목록" tabindex="0">${tableMarkup()}</div>` +
       `<div class="modal__actions shortcut-dialog__actions">` +
       `<button type="button" class="btn btn--primary shortcut-dialog__ok">닫기</button>` +
       `</div></div>`;

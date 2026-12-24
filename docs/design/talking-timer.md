@@ -596,3 +596,18 @@ AudioContext
 - 와플 생활 도구 `말하는 알람`, 수험 모음 `핑크모도로`, 건강 카테고리 `수면 PC 통신`(핑크 노이즈) — 2026-12-23/24 확인
 - vibehong.shop 224개 앱 점검: `교실 자리 바꾸기 도우미`에 타이머가 곁들여 있을 뿐, TTS·프리셋·집중 소리를 갖춘 수업 타이머 없음
 - 관련 설계 문서: `docs/vibe-coding-app-ideas-2026-12-23.md` 5번 아이디어
+
+## 13. v3 반영 메모
+
+v3(3.0.0)에서 아래 내용이 추가·변경되었다. 자세한 계획과 구현 메모는 [`docs/plans/talking-timer-v3.md`](../plans/talking-timer-v3.md)를 따른다.
+
+- **비목표 유지**: 계정·서버·원격 제어·분석 도구·마이크 녹음은 여전히 넣지 않는다. 공유는 JSON 파일과 주소에만 내용을 담는 `?share=` 링크로 해결한다.
+- **타이머**: `−1분`(총 시간 유지)·`+5분`·종료 후 `1분 더`/`5분 더`(단일 타이머) 추가. `ActiveTimer.fired`는 기본 마일스톤 외에 `extra:<id>`를 허용한다.
+- **문구·마일스톤**: `AnnouncementField`가 `start·min5·min1·sec10·finish`로 확장되고 `custom` 오버라이드를 포함한다. `ExtraMilestone { id, secondsBeforeEnd(5~3600), text }`를 최대 8개 저장하며 `plannedMs > secondsBeforeEnd*1000 + 30초`일 때만 발화한다.
+- **나만의 프리셋**: `UserPreset { id("user-…"), label(1~20), minutes(1~180), kind }` 최대 12개. `ActiveTimer.presetId = "custom"`, `label = 프리셋 이름`, `userPresetId`로 참조하며 문구는 custom 오버라이드를 공유한다.
+- **수업 리듬**: `SequenceStep.repeat`(1~12, 1은 생략), `SequenceRun.repeatIndex`(0은 생략), `SequenceRun.completedSteps`(StepRecord[]) 추가. `sequenceRemainingMs()`로 전체 남은 시간을 계산하고, 다음 단계 대기는 설정 `sequenceTransitionSeconds(0|3|5|10)`을 따른다. 0이면 수동 모드로 자동 이어하기·재무장을 하지 않는다.
+- **설정 추가**: `speechVolume(100)`, `chimeVolume(70)`, `followSystemTheme(false)`, `displaySize("normal"|"large")`, `sequenceTransitionSeconds(3)`, `notifyOnFinish(false)`.
+- **오디오**: 차임은 음성 `onEnd`(또는 폴백) 뒤 재생, 음성 중 집중 소리 30% 더킹, `SpeechService`가 `onstart/onend/onerror`·폴백 타이머·1회 재시도 처리.
+- **멀티탭**: `ActiveTimer.owner`(탭 id)로 소유 탭만 소리·진행을 담당하고 나머지는 조용히 따라간다. `storage` 이벤트로 모든 저장 키를 동기화한다.
+- **저장 키**: 네임스페이스는 `talking-timer:v2` 유지, `presets`·`milestones` 키 추가. 내보내기 형식은 v3(설정 포함 전체 백업)이며 v2 가져오기를 호환한다.
+- **운영**: `scripts/check-bundle-size.mjs`(gzip 80KB 예산), `scripts/lighthouse-audit.mjs`(성능 90·접근성 100·권장사항 90), 배포 워크플로의 3브라우저 E2E 게이트.
