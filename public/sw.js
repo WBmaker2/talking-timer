@@ -4,9 +4,14 @@
  * network-first strategy with cache fallback so online visits get updates and
  * offline visits still run the whole app. Cross-origin requests are never
  * intercepted, and the page itself makes no runtime network calls.
+ *
+ * __BUILD_ID__ is replaced at build time by vite.config.ts so every deploy
+ * gets its own cache name. Updates wait until the page sends SKIP_WAITING
+ * (first installs activate automatically through the page's registration code).
  */
+const BUILD_ID = "__BUILD_ID__";
 const CACHE_PREFIX = "talking-timer-shell-";
-const CACHE_NAME = `${CACHE_PREFIX}v1`;
+const CACHE_NAME = `${CACHE_PREFIX}${BUILD_ID}`;
 const INDEX_URL = new URL("./index.html", self.location.href).href;
 
 const PRECACHE_PATHS = [
@@ -27,11 +32,14 @@ const PRECACHE_URLS = PRECACHE_PATHS.map(
 
 self.addEventListener("install", (event) => {
   event.waitUntil(
-    caches
-      .open(CACHE_NAME)
-      .then((cache) => cache.addAll(PRECACHE_URLS))
-      .then(() => self.skipWaiting()),
+    caches.open(CACHE_NAME).then((cache) => cache.addAll(PRECACHE_URLS)),
   );
+});
+
+self.addEventListener("message", (event) => {
+  if (event.data && event.data.type === "SKIP_WAITING") {
+    self.skipWaiting();
+  }
 });
 
 self.addEventListener("activate", (event) => {

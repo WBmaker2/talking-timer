@@ -17,23 +17,50 @@ function isKoreanVoice(voice: SpeechSynthesisVoice): boolean {
   return typeof voice.lang === "string" && voice.lang.toLowerCase().startsWith("ko");
 }
 
+export function sortKoreanVoices(
+  voices: readonly SpeechSynthesisVoice[],
+): SpeechSynthesisVoice[] {
+  return voices
+    .filter(isKoreanVoice)
+    .slice()
+    .sort((a, b) => {
+      const localDelta = Number(b.localService === true) - Number(a.localService === true);
+      if (localDelta !== 0) return localDelta;
+      const nameDelta = String(a.name ?? "").localeCompare(String(b.name ?? ""), "ko");
+      if (nameDelta !== 0) return nameDelta;
+      return String(a.voiceURI ?? "").localeCompare(String(b.voiceURI ?? ""));
+    });
+}
+
 /**
- * Priority: a locally installed Korean voice, then any Korean voice.
- * Returning null means TTS is disabled and the app falls back to chime + screen.
+ * Priority:
+ * 1. the teacher's preferred Korean voice (when it is still installed)
+ * 2. a locally installed Korean voice
+ * 3. any Korean voice
+ * 4. null → TTS disabled, fall back to chime + captions
  */
 export function selectKoreanVoice(
   voices: readonly SpeechSynthesisVoice[],
+  preferredVoiceURI: string | null = null,
 ): SpeechSynthesisVoice | null {
   const korean = voices.filter(isKoreanVoice);
   if (korean.length === 0) return null;
+  if (preferredVoiceURI) {
+    const preferred = korean.find(
+      (voice) => voice.voiceURI === preferredVoiceURI,
+    );
+    if (preferred) return preferred;
+  }
   return korean.find((voice) => voice.localService === true) ?? korean[0] ?? null;
 }
 
 export class SpeechService {
   private synth: SpeechSynthesis | null;
   private status: VoiceStatus = "checking";
-  private listeners = new Set<(status: VoiceStatus) => void>();
+  private readonly listeners = new Set<(status: VoiceStatus) => void>();
+  private readonly voiceListeners = new Set<() => void>();
   private timer: ReturnType<typeof setTimeout> | null = null;
+  private voiceSignature = "";
   private readonly onVoicesChanged = (): void => this.refreshVoices();
 
   constructor(private readonly waitMs: number = KOREAN_VOICE_WAIT_MS) {
@@ -62,7 +89,8 @@ export class SpeechService {
       this.timer = setTimeout(() => {
         this.timer = null;
         if (this.status === "checking") {
-          this.setStatus(this.getSelectedVoice() ? "ready" : "unavailable");
+          this.refreshVoices();
+          if (this.status === "checking") this.setStatus("unavailable");
         }
       }, this.waitMs);
     }
@@ -77,6 +105,15 @@ export class SpeechService {
     listener(this.status);
     return () => {
       this.listeners.delete(listener);
+    };
+  }
+
+  /** Notifies when the Korean voice list changes (including the first load). */
+  subscribeVoices(listener: () => void): () => void {
+    this.voiceListeners.add(listener);
+    listener();
+    return () => {
+      this.voiceListeners.delete(listener);
     };
   }
 
@@ -96,8 +133,15 @@ export class SpeechService {
     }
   }
 
-  private getSelectedVoice(): SpeechSynthesisVoice | null {
-    return selectKoreanVoice(this.getVoices());
+  /** Korean voices only, locally installed voices first, then by name. */
+  getKoreanVoices(): SpeechSynthesisVoice[] {
+    return sortKoreanVoices(this.getVoices());
+  }
+
+  getSelectedVoice(
+    preferredVoiceURI: string | null = null,
+  ): SpeechSynthesisVoice | null {
+    return selectKoreanVoice(this.getVoices(), preferredVoiceURI);
   }
 
   private clearTimer(): void {
@@ -107,10 +151,25 @@ export class SpeechService {
     }
   }
 
+  private voiceListSignature(voices: readonly SpeechSynthesisVoice[]): string {
+    return voices
+      .map(
+        (voice) =>
+          `${voice.voiceURI}|${voice.name}|${voice.lang}|${voice.localService === true ? "local" : "online"}`,
+      )
+      .join(";");
+  }
+
   private refreshVoices(): void {
     if (!this.synth) return;
-    const voice = this.getSelectedVoice();
-    if (voice) {
+    const korean = this.getKoreanVoices();
+    const signature = this.voiceListSignature(korean);
+    if (signature !== this.voiceSignature) {
+      this.voiceSignature = signature;
+      this.voiceListeners.forEach((listener) => listener());
+    }
+
+    if (korean.length > 0) {
       this.clearTimer();
       this.setStatus("ready");
     } else if (this.status === "ready") {
@@ -122,12 +181,16 @@ export class SpeechService {
    * Speaks exactly one sentence. The previous sentence is cancelled first so
    * announcements never queue up or overlap.
    */
-  speak(text: string, rate: VoiceRate): boolean {
+  speak(
+    text: string,
+    rate: VoiceRate,
+    preferredVoiceURI: string | null = null,
+  ): boolean {
     if (!this.synth || !text) return false;
-    if (this.status === "checking") this.refreshVoices();
+    this.refreshVoices();
     if (this.status !== "ready") return false;
 
-    const voice = this.getSelectedVoice();
+    const voice = this.getSelectedVoice(preferredVoiceURI);
     if (!voice) {
       this.clearTimer();
       this.setStatus("unavailable");

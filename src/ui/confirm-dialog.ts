@@ -60,20 +60,23 @@ export class ConfirmDialog {
     });
     dialog.addEventListener("keydown", (event) => {
       if (event.key !== "Tab") return;
+      // Always cycle explicitly between the two actions. This also works in
+      // WebKit, where native Tab order inside a modal dialog can leave the
+      // buttons or stay on the same control.
+      event.preventDefault();
       const active = document.activeElement;
       if (event.shiftKey) {
-        if (active === this.cancelButton || !dialog.contains(active)) {
-          event.preventDefault();
-          this.confirmButton.focus();
-        }
-      } else if (active === this.confirmButton || !dialog.contains(active)) {
-        event.preventDefault();
+        if (active === this.cancelButton) this.confirmButton.focus();
+        else this.cancelButton.focus();
+      } else if (active === this.cancelButton) {
+        this.confirmButton.focus();
+      } else {
         this.cancelButton.focus();
       }
     });
   }
 
-  open(options: ConfirmOptions): Promise<boolean> {
+  open(options: ConfirmOptions, opener?: HTMLElement | null): Promise<boolean> {
     if (this.resolver || this.element.open) {
       // A second open request while one is active should never happen because
       // shortcuts and pointer events are blocked by the modal.
@@ -82,10 +85,15 @@ export class ConfirmDialog {
 
     return new Promise<boolean>((resolve) => {
       this.resolver = resolve;
-      this.previousFocus =
-        document.activeElement instanceof HTMLElement
+      const candidate =
+        opener ??
+        (document.activeElement instanceof HTMLElement
           ? document.activeElement
-          : null;
+          : null);
+      // Safari/WebKit does not focus buttons on mouse click, so callers pass
+      // the trigger element explicitly to guarantee focus restoration.
+      this.previousFocus =
+        candidate && candidate !== document.body ? candidate : null;
       this.titleEl.textContent = options.title;
       this.messageEl.textContent = options.message;
       this.cancelButton.textContent = options.cancelLabel ?? "취소";

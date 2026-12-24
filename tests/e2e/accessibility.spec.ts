@@ -1,9 +1,15 @@
 import AxeBuilder from "@axe-core/playwright";
 import type { Page } from "@playwright/test";
-import { expect, preparePage, seedSettings, test } from "./helpers";
+import {
+  expect,
+  preparePage,
+  seedSettings,
+  setDocumentVisibility,
+  test,
+} from "./helpers";
 
 const WCAG_TAGS = ["wcag2a", "wcag2aa", "wcag21a", "wcag21aa", "wcag22aa"];
-const THEMES = ["light", "dark", "contrast"] as const;
+const THEMES = ["light", "dark", "contrast", "chalkboard"] as const;
 
 async function analyze(page: Page): Promise<void> {
   // Scan final colours with transitions disabled so axe does not sample an
@@ -92,6 +98,67 @@ test.describe("자동 접근성 검사 (axe, WCAG 2.0/2.1/2.2 A·AA)", () => {
     await page.getByRole("button", { name: "업데이트 내역" }).click();
     const logDialog = page.getByRole("dialog", { name: "업데이트 내역" });
     await expect(logDialog).toBeVisible();
+    await analyze(page);
+  });
+
+  test("키보드 단축키 도움말 대화상자", async ({ page }) => {
+    await preparePage(page, { speech: "ko", audio: false });
+    await page.goto("/");
+    await page.locator("#open-shortcuts-btn").click();
+    const dialog = page.getByRole("dialog", { name: "키보드 단축키" });
+    await expect(dialog).toBeVisible();
+    await analyze(page);
+  });
+
+  test("수업 리듬 패널·편집 모달·대기 화면·완료 요약", async ({ page }) => {
+    await preparePage(page, { speech: "ko", audio: false, clock: true });
+    await page.goto("/");
+    await page.locator("#board-mode-sequences").click();
+    await expect(page.locator("#sequences-panel")).toBeVisible();
+    await analyze(page);
+
+    await page.locator("#new-sequence-btn").click();
+    const editor = page.locator("dialog.sequence-editor-dialog");
+    await expect(editor).toBeVisible();
+    await editor.locator("#seq-name").fill("점검용 수업 리듬");
+    await editor.locator("#seq-add-step").click();
+    await expect(editor.locator(".seq-step")).toHaveCount(1);
+    await analyze(page);
+    await editor.locator("#seq-cancel").click();
+    await expect(editor).toBeHidden();
+
+    // Interstitial + final summary screens. Hiding the tab while the step ends
+    // parks the interstitial (no auto-advance), so the clock can keep flowing
+    // for axe while the interstitial UI stays on screen for inspection.
+    await page
+      .locator('[data-sequence-card="builtin-exam-cleanup"]')
+      .getByRole("button", { name: /시작/ })
+      .click();
+    await expect(page.locator("#timer-time")).toHaveText("20:00");
+    await setDocumentVisibility(page, "hidden");
+    await page.clock.fastForward(20 * 60_000);
+    await expect(page.locator("#timer-status-text")).toHaveText("다음 단계");
+    await analyze(page);
+
+    await setDocumentVisibility(page, "visible");
+    await page.getByRole("button", { name: "바로 시작" }).click();
+    await expect(page.locator("#timer-preset-label")).toHaveText("정리 2분");
+    await page.clock.fastForward(2 * 60_000);
+    await expect(
+      page.getByRole("heading", { name: "수업 리듬을 마쳤어요!" }),
+    ).toBeVisible();
+    await analyze(page);
+  });
+
+  test("시험 모드 타이머 화면", async ({ page }) => {
+    await preparePage(page, { speech: "ko", audio: false });
+    await seedSettings(page, { examMode: true });
+    await page.goto("/");
+    await page.getByRole("button", { name: "모둠 5분 시작" }).click();
+    await expect(page.locator("#exam-badge")).toBeVisible();
+    await expect(page.locator("#caption-text")).toHaveText(
+      "모둠 활동을 시작합니다. 5분 있습니다.",
+    );
     await analyze(page);
   });
 });

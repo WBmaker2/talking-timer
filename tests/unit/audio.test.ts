@@ -142,4 +142,38 @@ describe("Korean voice selection", () => {
     ).toBeNull();
     expect(selectKoreanVoice([])).toBeNull();
   });
+
+  it("honours a preferred Korean voice URL, even over a local default", () => {
+    const local = voice({
+      name: "Local Korean",
+      lang: "ko-KR",
+      localService: true,
+      voiceURI: "ko-local",
+    });
+    const online = voice({
+      name: "Online Korean",
+      lang: "ko-KR",
+      localService: false,
+      voiceURI: "ko-online",
+    });
+    expect(selectKoreanVoice([local, online], "ko-online")?.name).toBe(
+      "Online Korean",
+    );
+    expect(selectKoreanVoice([local, online], "ko-local")?.name).toBe(
+      "Local Korean",
+    );
+  });
+
+  it("falls back to automatic priority when the preferred voice is missing or not Korean", () => {
+    const local = voice({ name: "Local Korean", lang: "ko-KR", localService: true, voiceURI: "ko-local" });
+    const online = voice({ name: "Online Korean", lang: "ko-KR", localService: false, voiceURI: "ko-online" });
+    const english = voice({ name: "English", lang: "en-US", localService: true, voiceURI: "en-local" });
+    expect(selectKoreanVoice([online, local, english], "ko-removed")?.name).toBe(
+      "Local Korean",
+    );
+    expect(selectKoreanVoice([online, local, english], "en-local")?.name).toBe(
+      "Local Korean",
+    );
+    expect(selectKoreanVoice([online, local], null)?.name).toBe("Local Korean");
+  });
 });

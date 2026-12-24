@@ -28,5 +28,19 @@ export default defineConfig({
         viewport: { width: 1366, height: 768 },
       },
     },
+    {
+      name: "firefox",
+      use: {
+        ...devices["Desktop Firefox"],
+        viewport: { width: 1366, height: 768 },
+      },
+    },
+    {
+      name: "webkit",
+      use: {
+        ...devices["Desktop Safari"],
+        viewport: { width: 1366, height: 768 },
+      },
+    },
   ],
 });

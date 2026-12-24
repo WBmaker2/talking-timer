@@ -148,12 +148,15 @@ export class UpdateHistoryDialog {
     });
   }
 
-  open(): void {
+  open(opener?: HTMLElement | null): void {
     if (this.element.open) return;
-    this.previousFocus =
-      document.activeElement instanceof HTMLElement
+    const candidate =
+      opener ??
+      (document.activeElement instanceof HTMLElement
         ? document.activeElement
-        : null;
+        : null);
+    this.previousFocus =
+      candidate && candidate !== document.body ? candidate : null;
     this.element.showModal();
     this.closeButton.focus();
   }

@@ -7,6 +7,11 @@ const EDITABLE_SELECTOR =
 const ACTIVATION_SELECTOR =
   'button, a[href], summary, [role="button"], [role="link"], input, select, textarea';
 
+export interface ShortcutActions {
+  confirmDialog: ConfirmDialog;
+  openShortcutHelp: () => void;
+}
+
 function matchesSelector(target: EventTarget | null, selector: string): boolean {
   return target instanceof Element && target.closest(selector) !== null;
 }
@@ -15,11 +20,11 @@ function hasOpenDialog(): boolean {
   return document.querySelector("dialog[open]") !== null;
 }
 
-/** Moves keyboard focus through the five preset tiles; N starts at the first. */
+/** Moves keyboard focus through the visible preset tiles; N starts at the first. */
 export function focusNextPreset(step = 1): void {
   const tiles = [
     ...document.querySelectorAll<HTMLButtonElement>("[data-preset-tile]"),
-  ];
+  ].filter((tile) => tile.offsetParent !== null);
   if (tiles.length === 0) return;
 
   const current = document.activeElement;
@@ -35,19 +40,19 @@ export function focusNextPreset(step = 1): void {
 
 /**
  * Global keyboard shortcuts.
- * - Space: start the highlighted/home preset or pause/resume/restart the timer
- * - R: reset (with confirmation while running)
+ * - Space: quick start / pause / resume / restart / start next sequence step
+ * - T: announce remaining time once (timer)
+ * - R: reset (with confirmation while running or waiting between steps)
  * - +: add one minute
- * - N: focus the next preset tile on Home
+ * - N: focus the next preset tile on Home (timer panel)
  * - F: toggle fullscreen
- * - M: toggle mute
- * Shortcuts never fire while typing, while a dialog is open, or when a
- * modifier (Ctrl/Cmd/Alt) is held. Space on a focused button keeps the
- * button's native activation instead of being hijacked.
+ * - M: toggle mute (exam mode shows an explanation toast)
+ * - ?: open the shortcut help dialog
+ * Shortcuts never fire while typing, while a dialog is open, or with modifiers.
  */
 export function installShortcuts(
   app: TalkingTimerApp,
-  confirmDialog: ConfirmDialog,
+  actions: ShortcutActions,
 ): () => void {
   const onKeyDown = (event: KeyboardEvent): void => {
     if (
@@ -65,6 +70,13 @@ export function installShortcuts(
     const code = event.code;
     const key = event.key;
     const route = app.route;
+
+    // Keyboard help: works on every route.
+    if (key === "?" || (code === "Slash" && event.shiftKey)) {
+      event.preventDefault();
+      if (!event.repeat) actions.openShortcutHelp();
+      return;
+    }
 
     if (code === "Space" || key === " ") {
       if (matchesSelector(event.target, ACTIVATION_SELECTOR)) {
@@ -101,9 +113,15 @@ export function installShortcuts(
 
     if (route !== "timer") return;
 
+    if (code === "KeyT") {
+      event.preventDefault();
+      if (!event.repeat) app.announceRemaining();
+      return;
+    }
+
     if (code === "KeyR") {
       event.preventDefault();
-      if (!event.repeat) void requestTimerReset(app, confirmDialog);
+      if (!event.repeat) void requestTimerReset(app, actions.confirmDialog);
       return;
     }
 

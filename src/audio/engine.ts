@@ -1,9 +1,10 @@
-import type { FocusSound } from "../domain/types";
+import type { ChimePattern, FocusSound } from "../domain/types";
 
 export type NoiseType = Exclude<FocusSound, "none">;
 
 export const FOCUS_FADE_SECONDS = 0.3;
 export const FOCUS_BUFFER_SECONDS = 2;
+export const PREVIEW_FOCUS_DURATION_MS = 4000;
 
 type AudioContextConstructor = typeof AudioContext;
 
@@ -133,6 +134,8 @@ export class AudioEngine {
   private ctx: AudioContext | null = null;
   private chimeGain: GainNode | null = null;
   private layer: FocusLayer | null = null;
+  private previewLayer: FocusLayer | null = null;
+  private previewTimer: ReturnType<typeof setTimeout> | null = null;
   private buffers = new Map<string, AudioBuffer>();
   private volume = 40;
 
@@ -199,22 +202,14 @@ export class AudioEngine {
     }
   }
 
-  startFocus(type: NoiseType, volumePercent: number): void {
-    this.volume = clampVolume(volumePercent);
+  private createFocusLayer(
+    type: NoiseType,
+    volumePercent: number,
+  ): FocusLayer | null {
     const ctx = this.ensureContext();
-    if (!ctx) return;
-    void this.unlock();
-
-    if (this.layer?.type === type) {
-      this.setFocusVolume(this.volume);
-      return;
-    }
-
-    // Switching colours fades the old bed out while the new one fades in.
-    this.stopFocus(true);
-
+    if (!ctx) return null;
     const buffer = this.ensureBuffer(type, ctx);
-    if (!buffer) return;
+    if (!buffer) return null;
 
     try {
       const now = ctx.currentTime;
@@ -223,7 +218,7 @@ export class AudioEngine {
       source.loop = true;
 
       const gain = ctx.createGain();
-      const target = focusGainFor(type, this.volume);
+      const target = focusGainFor(type, volumePercent);
       gain.gain.setValueAtTime(0.0001, now);
       gain.gain.linearRampToValueAtTime(target, now + FOCUS_FADE_SECONDS);
 
@@ -259,10 +254,64 @@ export class AudioEngine {
 
       const layer: FocusLayer = { type, source, gain, filter, lfo, lfoGain };
       source.onended = () => this.disconnectLayer(layer);
-      this.layer = layer;
+      return layer;
     } catch {
       // Audio failure must never stop the timer.
+      return null;
     }
+  }
+
+  startFocus(type: NoiseType, volumePercent: number): void {
+    this.volume = clampVolume(volumePercent);
+    const ctx = this.ensureContext();
+    if (!ctx) return;
+    void this.unlock();
+
+    if (this.layer?.type === type) {
+      this.setFocusVolume(this.volume);
+      return;
+    }
+
+    // Switching colours fades the old bed out while the new one fades in.
+    this.stopFocus(true);
+
+    const layer = this.createFocusLayer(type, this.volume);
+    if (layer) this.layer = layer;
+  }
+
+  /**
+   * Plays a short, independent focus-sound sample for the Settings preview.
+   * It never touches the live timer focus layer and stops automatically.
+   */
+  previewFocus(
+    type: NoiseType,
+    volumePercent: number,
+    durationMs: number = PREVIEW_FOCUS_DURATION_MS,
+  ): void {
+    this.stopPreview(true);
+    const ctx = this.ensureContext();
+    if (!ctx) return;
+    void this.unlock();
+    const layer = this.createFocusLayer(type, volumePercent);
+    if (!layer) return;
+    this.previewLayer = layer;
+    this.previewTimer = setTimeout(() => {
+      this.previewTimer = null;
+      if (this.previewLayer === layer) {
+        this.previewLayer = null;
+        this.scheduleStop(layer, true);
+      }
+    }, Math.max(50, durationMs));
+  }
+
+  stopPreview(fade = true): void {
+    if (this.previewTimer != null) {
+      clearTimeout(this.previewTimer);
+      this.previewTimer = null;
+    }
+    const layer = this.previewLayer;
+    this.previewLayer = null;
+    if (layer) this.scheduleStop(layer, fade);
   }
 
   stopFocus(fade = true): void {
@@ -337,16 +386,19 @@ export class AudioEngine {
   }
 
   /**
-   * Two rising pairs of sine tones (880 Hz → 1320 Hz, 0.18 s each), played
-   * once at the end of a session. Returns false when Web Audio is unavailable.
+   * Starts the end chime. "double" plays two rising pairs, "triple" plays
+   * three pairs. Each note is a sine tone (880 Hz → 1320 Hz, 0.18 s each).
+   * Returns false when Web Audio is unavailable.
    */
-  playChime(): boolean {
+  playChime(pattern: ChimePattern = "double"): boolean {
     const ctx = this.ensureContext();
     if (!ctx || !this.chimeGain) return false;
     void this.unlock();
 
     const base = ctx.currentTime + 0.02;
-    const notes = [880, 1320, 880, 1320];
+    const pairs = pattern === "triple" ? 3 : 2;
+    const notes: number[] = [];
+    for (let pair = 0; pair < pairs; pair += 1) notes.push(880, 1320);
     const step = 0.22;
     try {
       notes.forEach((frequency, index) => {
@@ -371,9 +423,10 @@ export class AudioEngine {
     }
   }
 
-  /** Tab hidden: stop focus sound immediately and suspend the context. */
+  /** Tab hidden: stop sound previews/focus immediately and suspend the context. */
   pageHidden(): void {
     this.stopFocus(false);
+    this.stopPreview(false);
     const ctx = this.ctx;
     if (ctx && ctx.state === "running") {
       void ctx.suspend().catch(() => undefined);

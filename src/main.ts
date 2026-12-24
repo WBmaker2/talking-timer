@@ -1,6 +1,10 @@
 import "./styles/main.css";
 import { TalkingTimerApp } from "./app/store";
 import {
+  initServiceWorkerUpdates,
+  type ServiceWorkerUpdateApi,
+} from "./platform/service-worker";
+import {
   CaptionBar,
   ToastHost,
   captionHostMarkup,
@@ -8,17 +12,27 @@ import {
 } from "./ui/banner";
 import { ConfirmDialog } from "./ui/confirm-dialog";
 import { HomeView } from "./ui/home";
+import { SequenceEditorDialog } from "./ui/sequence-editor";
 import { SettingsView } from "./ui/settings";
+import { ShortcutHelpDialog } from "./ui/shortcut-help";
 import { installShortcuts } from "./ui/shortcuts";
 import { TimerView } from "./ui/timer-view";
 import { UpdateHistoryDialog } from "./ui/update-log";
+import { UpdateNotice } from "./ui/update-notice";
 
 interface ViewHandle {
   destroy(): void;
+  publicShowSequences?(): void;
+  publicFocusPreset?(presetId: string): boolean;
 }
 
 const root = document.getElementById("app");
 if (!root) throw new Error("Missing #app root element.");
+
+// PWA shortcut parameters are read before the app canonicalizes the hash.
+const bootParams = new URLSearchParams(window.location.search);
+const bootPreset = bootParams.get("preset");
+const bootView = bootParams.get("view");
 
 root.innerHTML =
   `<div id="view-root" class="view-root"></div>` +
@@ -42,7 +56,21 @@ const captionBar = new CaptionBar(
 );
 const confirmDialog = new ConfirmDialog();
 const updateHistory = new UpdateHistoryDialog();
+const shortcutHelp = new ShortcutHelpDialog();
+const sequenceEditor = new SequenceEditorDialog();
 const app = new TalkingTimerApp();
+
+// Drop PWA shortcut query parameters from the visible URL.
+if (window.location.search) {
+  window.history.replaceState(
+    window.history.state,
+    "",
+    `${window.location.pathname}${window.location.hash}`,
+  );
+}
+
+const openUpdateLog = (opener?: HTMLElement): void => updateHistory.open(opener);
+const openShortcutHelp = (opener?: HTMLElement): void => shortcutHelp.open(opener);
 
 let currentView: ViewHandle | null = null;
 
@@ -56,6 +84,7 @@ function syncVoiceUi(): void {
 }
 
 function renderRoute(): void {
+  app.stopPreviews();
   currentView?.destroy();
   currentView = null;
   viewRoot.innerHTML = "";
@@ -63,13 +92,21 @@ function renderRoute(): void {
 
   switch (app.route) {
     case "home":
-      currentView = new HomeView(app, viewRoot, () => updateHistory.open());
+      currentView = new HomeView(app, viewRoot, {
+        openUpdateLog,
+        openShortcutHelp,
+        sequenceEditor,
+        confirmDialog,
+      });
       break;
     case "timer":
       currentView = new TimerView(app, viewRoot, confirmDialog);
       break;
     case "settings":
-      currentView = new SettingsView(app, viewRoot, confirmDialog);
+      currentView = new SettingsView(app, viewRoot, confirmDialog, {
+        openUpdateLog,
+        openShortcutHelp,
+      });
       break;
   }
   syncVoiceUi();
@@ -83,8 +120,18 @@ app.on("voice", syncVoiceUi);
 // Initial screen. afterMount() runs pending recovery/finish checks after the
 // view is subscribed, so a restored or just-finished timer is captioned.
 renderRoute();
+// Assignments happen inside renderRoute(), which TypeScript's control-flow
+// analysis cannot see through; read it back through a helper.
+const initialView = currentView as ViewHandle | null;
+if (initialView && typeof initialView.publicShowSequences === "function") {
+  if (bootView === "sequences") {
+    initialView.publicShowSequences();
+  } else if (bootPreset) {
+    initialView.publicFocusPreset?.(bootPreset);
+  }
+}
 app.afterMount();
-installShortcuts(app, confirmDialog);
+installShortcuts(app, { confirmDialog, openShortcutHelp });
 
 // The skip link targets <main id="main-content">. Because the app uses hash
 // routes, intercept the click so "#main-content" never becomes a route.
@@ -96,20 +143,16 @@ mustQuery<HTMLAnchorElement>("#skip-link").addEventListener("click", (event) => 
   main.scrollIntoView({ block: "start" });
 });
 
-function registerServiceWorker(): void {
-  if (!import.meta.env.PROD || !("serviceWorker" in navigator)) return;
-  const register = (): void => {
-    const swUrl = new URL("sw.js", document.baseURI).href;
-    const scope = new URL("./", document.baseURI).pathname;
-    navigator.serviceWorker.register(swUrl, { scope }).catch(() => {
-      // Offline support is an enhancement; the timer still works without it.
-    });
-  };
-  if (document.readyState === "complete") {
-    register();
-  } else {
-    window.addEventListener("load", register, { once: true });
-  }
-}
-
-registerServiceWorker();
+// Service worker update flow (production only; returns null in dev/tests).
+const updateNotice = new UpdateNotice({
+  onApply: (worker) => {
+    if (swApi) swApi.applyUpdate(worker);
+    else window.location.reload();
+  },
+});
+let swApi: ServiceWorkerUpdateApi | null = null;
+swApi = initServiceWorkerUpdates({
+  onUpdateAvailable: (worker) => updateNotice.show(worker),
+  onReload: () => window.location.reload(),
+  onApplyFailed: () => updateNotice.markFailed(),
+});

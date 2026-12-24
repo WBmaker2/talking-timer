@@ -4,6 +4,7 @@ import {
 } from "./presets";
 import type {
   ActiveTimer,
+  AnnouncementOverrides,
   CustomPreset,
   Milestone,
   PresetId,
@@ -219,8 +220,9 @@ function announcementText(
   presetId: PresetId,
   plannedMs: number,
   milestone: Milestone,
+  overrides?: AnnouncementOverrides,
 ): string {
-  const announcements = resolveAnnouncements(presetId, plannedMs);
+  const announcements = resolveAnnouncements(presetId, plannedMs, overrides);
   return announcements[milestone];
 }
 
@@ -235,6 +237,7 @@ export function dueAnnouncements(
   timer: ActiveTimer,
   settings: Settings,
   now: number,
+  overrides?: AnnouncementOverrides,
 ): DueAnnouncementsResult {
   if (timer.status !== "running" || timer.endsAt == null) {
     return { next: timer, speak: [], chime: false };
@@ -297,7 +300,12 @@ export function dueAnnouncements(
   let next: ActiveTimer = { ...timer, fired: canonicalFired(fired) };
   if (finishing) next = finishTimer(next);
 
-  const text = announcementText(timer.presetId, timer.plannedMs, latest);
+  const text = announcementText(
+    timer.presetId,
+    timer.plannedMs,
+    latest,
+    overrides,
+  );
   return {
     next,
     speak: text ? [text] : [],

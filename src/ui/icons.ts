@@ -21,7 +21,17 @@ export type IconName =
   | "restart"
   | "home"
   | "waves"
-  | "chevronDown";
+  | "chevronDown"
+  | "help"
+  | "download"
+  | "upload"
+  | "edit"
+  | "trash"
+  | "arrowUp"
+  | "arrowDown"
+  | "skip"
+  | "install"
+  | "copy";
 
 const ICON_PATHS: Record<IconName, string> = {
   settings:
@@ -57,6 +67,16 @@ const ICON_PATHS: Record<IconName, string> = {
   home: '<path d="M4 11l8-7 8 7"/><path d="M6 10v10h12V10"/><path d="M10 20v-6h4v6"/>',
   waves: '<path d="M4 10v4M8 7v10M12 4v16M16 7v10M20 10v4"/>',
   chevronDown: '<path d="M5 8.5l7 7 7-7"/>',
+  help: '<circle cx="12" cy="12" r="9"/><path d="M9.3 9.2a2.8 2.8 0 1 1 4.4 2.3c-1 .7-1.7 1.2-1.7 2.6"/><circle cx="12" cy="17.4" r="1" fill="currentColor" stroke="none"/>',
+  download: '<path d="M12 4v11M7 10l5 5 5-5M5 20h14"/>',
+  upload: '<path d="M12 16V5M7 10l5-5 5 5M5 20h14"/>',
+  edit: '<path d="M4 20h4l10.5-10.5-4-4L4 16z"/><path d="M13 7l4 4"/>',
+  trash: '<path d="M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13M10 11v6M14 11v6"/>',
+  arrowUp: '<path d="M12 20V5M6 11l6-6 6 6"/>',
+  arrowDown: '<path d="M12 4v15M6 13l6 6 6-6"/>',
+  skip: '<path d="M6 5l9 7-9 7z" fill="currentColor" stroke="none"/><path d="M18 5v14"/>',
+  install: '<rect x="6" y="3" width="12" height="18"/><path d="M12 7v6M9.5 10.5L12 13l2.5-2.5M10 18h4"/>',
+  copy: '<rect x="8" y="8" width="12" height="12"/><path d="M16 8V4H4v12h4"/>',
 };
 
 /** Inline SVG icon. Always decorative: the adjacent text supplies the name. */

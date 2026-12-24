@@ -1,11 +1,14 @@
 import { numberToKorean } from "./korean-number";
 import type {
+  AnnouncementOverrides,
   BuiltInPresetId,
   Milestone,
   PresetAnnouncements,
   PresetId,
   TimerPreset,
 } from "./types";
+
+export const MAX_ANNOUNCEMENT_LENGTH = 60;
 
 export const BUILT_IN_PRESETS: readonly TimerPreset[] = [
   {
@@ -127,6 +130,7 @@ export function fillAnnouncement(template: string, minutes: number): string {
 export function resolveAnnouncements(
   presetId: PresetId,
   plannedMs: number,
+  overrides?: AnnouncementOverrides,
 ): ResolvedAnnouncements {
   const minutes = Math.min(
     180,
@@ -146,11 +150,14 @@ export function resolveAnnouncements(
   const preset = findBuiltInPreset(presetId) ?? BUILT_IN_PRESETS[0];
   if (!preset) throw new Error("No built-in presets are defined.");
   const announcements: PresetAnnouncements = preset.announcements;
+  const override = preset.id === "custom" ? undefined : overrides?.[preset.id];
+  const startTemplate = override?.start ?? announcements.start;
+  const finishTemplate = override?.finish ?? announcements.finish;
   return {
-    start: fillAnnouncement(announcements.start, preset.minutes),
+    start: fillAnnouncement(startTemplate, preset.minutes),
     min5: announcements.min5 ?? DEFAULT_MIN5_TEXT,
     min1: announcements.min1 ?? DEFAULT_MIN1_TEXT,
     sec10: announcements.sec10 ?? DEFAULT_SEC10_TEXT,
-    finish: fillAnnouncement(announcements.finish, preset.minutes),
+    finish: fillAnnouncement(finishTemplate, preset.minutes),
   };
 }

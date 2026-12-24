@@ -3,7 +3,7 @@ import { test as base, expect, type Page } from "@playwright/test";
 /** 2026-12-24 14:00 local time: a predictable anchor for fake-clock tests. */
 export const START_TIME = new Date(2026, 11, 24, 14, 0, 0).getTime();
 
-export type SpeechMode = "ko" | "empty" | "unsupported";
+export type SpeechMode = "ko" | "multi" | "empty" | "unsupported";
 
 export interface SpeechState {
   spoken: string[];
@@ -15,6 +15,7 @@ export interface SpeechState {
     pitch: number;
     volume: number;
     voice: string | null;
+    voiceURI: string | null;
   } | null;
 }
 
@@ -75,6 +76,7 @@ export async function installSpeechStub(
           pitch: number;
           volume: number;
           voice: string | null;
+          voiceURI: string | null;
         } | null;
       } = { spoken: [], cancels: [], last: null };
       w.__speech = state;
@@ -108,7 +110,24 @@ export async function installSpeechStub(
                 voiceURI: "test-ko",
               },
             ]
-          : [];
+          : speechMode === "multi"
+            ? [
+                {
+                  lang: "ko-KR",
+                  name: "온라인 한국어 음성",
+                  localService: false,
+                  default: false,
+                  voiceURI: "ko-online",
+                },
+                {
+                  lang: "ko-KR",
+                  name: "기기에 저장된 한국어 음성",
+                  localService: true,
+                  default: true,
+                  voiceURI: "ko-local",
+                },
+              ]
+            : [];
 
       const listeners: Record<string, Array<() => void>> = {};
       const synth = {
@@ -122,6 +141,7 @@ export async function installSpeechStub(
             pitch: utterance.pitch,
             volume: utterance.volume,
             voice: utterance.voice?.name ?? null,
+            voiceURI: utterance.voice?.voiceURI ?? null,
           };
         },
         cancel: () => {
@@ -276,9 +296,9 @@ export async function seedSettings(
   patch: Record<string, unknown>,
 ): Promise<void> {
   await page.addInitScript((settingsPatch) => {
-    if (!localStorage.getItem("talking-timer:v1:settings")) {
+    if (!localStorage.getItem("talking-timer:v2:settings")) {
       localStorage.setItem(
-        "talking-timer:v1:settings",
+        "talking-timer:v2:settings",
         JSON.stringify(settingsPatch),
       );
     }

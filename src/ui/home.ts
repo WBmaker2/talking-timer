@@ -5,16 +5,30 @@ import {
   isBuiltInPresetId,
   isPresetId,
 } from "../domain/presets";
+import {
+  BUILT_IN_SEQUENCES,
+  MAX_USER_SEQUENCES,
+  sequenceStepsSummary,
+  sequenceTotalMinutes,
+  findBuiltInSequence,
+} from "../domain/sequences";
 import { formatRemaining, MINUTE_MS } from "../domain/timer";
-import type { FocusSound, RecentPreset, TimerPreset } from "../domain/types";
+import type {
+  FocusSound,
+  RecentPreset,
+  SequenceTemplate,
+  TimerPreset,
+} from "../domain/types";
 import {
   RECENT_DISPLAY_LIMIT,
   recentLabel,
   recentTimerLabel,
 } from "../storage/local";
+import type { ConfirmDialog } from "./confirm-dialog";
 import { escapeHtml } from "./html";
 import { icon } from "./icons";
 import { brandMarkup, voiceNoticeMarkup } from "./partials";
+import type { SequenceEditorDialog } from "./sequence-editor";
 
 const FOCUS_SOUND_LABELS: Record<FocusSound, string> = {
   none: "무음",
@@ -23,6 +37,15 @@ const FOCUS_SOUND_LABELS: Record<FocusSound, string> = {
   brown: "브라운",
   rain: "빗소리",
 };
+
+export interface HomeViewOptions {
+  openUpdateLog: (opener?: HTMLElement) => void;
+  openShortcutHelp: (opener?: HTMLElement) => void;
+  sequenceEditor: SequenceEditorDialog;
+  confirmDialog: ConfirmDialog;
+}
+
+type BoardMode = "timer" | "sequences";
 
 function presetTileMarkup(preset: TimerPreset, index: number): string {
   const clock = formatRemaining(preset.minutes * MINUTE_MS);
@@ -48,11 +71,21 @@ export class HomeView {
   private readonly customForm: HTMLFormElement;
   private readonly customInput: HTMLInputElement;
   private readonly customError: HTMLElement;
+  private readonly timerPanel: HTMLElement;
+  private readonly sequencesPanel: HTMLElement;
+  private readonly boardTitleEl: HTMLElement;
+  private readonly boardSubTimerEl: HTMLElement;
+  private readonly boardSubSequencesEl: HTMLElement;
+  private readonly modeTimerButton: HTMLButtonElement;
+  private readonly modeSequencesButton: HTMLButtonElement;
+
+  private sequencesSignature = "";
+  private sequencesRendered = false;
 
   constructor(
     private readonly app: TalkingTimerApp,
     private readonly container: HTMLElement,
-    private readonly onOpenUpdateLog: () => void,
+    private readonly options: HomeViewOptions,
   ) {
     this.container.innerHTML = this.template();
 
@@ -63,13 +96,25 @@ export class HomeView {
     this.customForm = this.query<HTMLFormElement>("#custom-form");
     this.customInput = this.query<HTMLInputElement>("#custom-minutes");
     this.customError = this.query("#custom-error");
+    this.timerPanel = this.query("#timer-panel");
+    this.sequencesPanel = this.query("#sequences-panel");
+    this.boardTitleEl = this.query("#presets-title");
+    this.boardSubTimerEl = this.query("#board-sub-timer");
+    this.boardSubSequencesEl = this.query("#board-sub-sequences");
+    this.modeTimerButton = this.query<HTMLButtonElement>("#board-mode-timer");
+    this.modeSequencesButton = this.query<HTMLButtonElement>("#board-mode-sequences");
 
     this.renderRecent();
+    this.renderSequencesPanel();
+    this.setBoardMode("timer");
     this.syncStatus();
     this.bind();
 
     this.unsubscribers.push(
-      this.app.on("state", () => this.syncStatus()),
+      this.app.on("state", () => {
+        this.syncStatus();
+        this.syncSequencesPanel();
+      }),
       this.app.on("voice", () => this.syncStatus()),
     );
   }
@@ -78,6 +123,24 @@ export class HomeView {
     this.abort.abort();
     for (const unsubscribe of this.unsubscribers) unsubscribe();
     this.unsubscribers.length = 0;
+  }
+
+  /** Used by main.ts for PWA shortcut query parameters. */
+  publicShowSequences(): void {
+    this.setBoardMode("sequences");
+  }
+
+  /** Used by `?preset=group5` PWA shortcuts; never auto-starts a timer. */
+  publicFocusPreset(presetId: string): boolean {
+    if (!isBuiltInPresetId(presetId)) return false;
+    this.setBoardMode("timer");
+    const tile = this.container.querySelector<HTMLButtonElement>(
+      `[data-preset-tile="${presetId}"]`,
+    );
+    if (!tile) return false;
+    tile.focus();
+    tile.scrollIntoView({ block: "nearest" });
+    return true;
   }
 
   private query<T extends HTMLElement = HTMLElement>(selector: string): T {
@@ -119,15 +182,24 @@ export class HomeView {
       `</dl>` +
       `<div class="hero-footer">` +
       `<button type="button" class="link-button" id="open-update-log-btn">${icon("history")}<span>업데이트 내역</span>${icon("arrowRight", "icon--small")}</button>` +
-      `<p class="hero-shortcut"><kbd>Space</kbd><span id="home-space-hint">${escapeHtml(quickLabel)} 시작</span></p>` +
+      `<span class="hero-shortcut"><kbd>Space</kbd><span id="home-space-hint">${escapeHtml(quickLabel)} 시작</span></span>` +
+      `<button type="button" class="hero-shortcut hero-shortcut--button" id="open-shortcuts-btn"><kbd>?</kbd><span>키보드 단축키</span></button>` +
       `</div>` +
       `</div>` +
       `</section>` +
       `<section class="home-board" aria-labelledby="presets-title">` +
       `<div class="board-head">` +
+      `<div class="board-head__copy">` +
       `<h2 class="board-title" id="presets-title">수업 프리셋</h2>` +
-      `<p class="board-sub">버튼을 누르면 바로 시작합니다. <span class="board-key"><kbd>N</kbd> 다음 프리셋</span></p>` +
+      `<p class="board-sub" id="board-sub-timer">버튼을 누르면 바로 시작합니다. <span class="board-key"><kbd>N</kbd> 다음 프리셋</span></p>` +
+      `<p class="board-sub" id="board-sub-sequences" hidden>여러 단계를 이어서 자동으로 진행합니다. <span class="board-key">3초 뒤 다음 단계</span></p>` +
       `</div>` +
+      `<div class="board-modes" role="group" aria-label="시작 방식 선택">` +
+      `<button type="button" class="board-mode" id="board-mode-timer" aria-pressed="true">타이머</button>` +
+      `<button type="button" class="board-mode" id="board-mode-sequences" aria-pressed="false">수업 리듬</button>` +
+      `</div>` +
+      `</div>` +
+      `<div id="timer-panel">` +
       `<div class="preset-grid">` +
       tiles +
       `<form class="preset-tile preset-tile--custom" id="custom-form" novalidate>` +
@@ -140,6 +212,8 @@ export class HomeView {
       `<p class="field-error" id="custom-error" role="alert" hidden></p>` +
       `</form>` +
       `</div>` +
+      `</div>` +
+      `<div id="sequences-panel" hidden></div>` +
       `</section>` +
       `</main>` +
       `</div>`
@@ -156,11 +230,29 @@ export class HomeView {
     );
     this.query("#open-update-log-btn").addEventListener(
       "click",
-      () => this.onOpenUpdateLog(),
+      (event) =>
+        this.options.openUpdateLog(event.currentTarget as HTMLElement),
+      { signal },
+    );
+    this.query("#open-shortcuts-btn").addEventListener(
+      "click",
+      (event) =>
+        this.options.openShortcutHelp(event.currentTarget as HTMLElement),
       { signal },
     );
 
-    this.query(".preset-grid").addEventListener(
+    this.modeTimerButton.addEventListener(
+      "click",
+      () => this.setBoardMode("timer"),
+      { signal },
+    );
+    this.modeSequencesButton.addEventListener(
+      "click",
+      () => this.setBoardMode("sequences"),
+      { signal },
+    );
+
+    this.query("#timer-panel").addEventListener(
       "click",
       (event) => {
         const target = event.target as Element | null;
@@ -221,6 +313,159 @@ export class HomeView {
       },
       { signal },
     );
+
+    this.sequencesPanel.addEventListener(
+      "click",
+      (event) => {
+        const target = event.target as Element | null;
+        const button = target?.closest<HTMLButtonElement>("[data-seq-start], [data-seq-edit], [data-seq-duplicate], [data-seq-delete]");
+        if (!button) return;
+
+        if (button.dataset.seqStart) {
+          this.app.startSequence(button.dataset.seqStart);
+          return;
+        }
+        if (button.dataset.seqDuplicate) {
+          const template = findBuiltInSequence(button.dataset.seqDuplicate);
+          if (template) void this.openSequenceEditor("duplicate", template, button);
+          return;
+        }
+        if (button.dataset.seqEdit) {
+          const template = this.app.userSequences.find(
+            (item) => item.id === button.dataset.seqEdit,
+          );
+          if (template) void this.openSequenceEditor("edit", template, button);
+          return;
+        }
+        if (button.dataset.seqDelete) {
+          void this.confirmDeleteSequence(button.dataset.seqDelete, button);
+        }
+      },
+      { signal },
+    );
+  }
+
+  private setBoardMode(mode: BoardMode): void {
+    const isTimer = mode === "timer";
+    this.timerPanel.hidden = !isTimer;
+    this.sequencesPanel.hidden = isTimer;
+    this.modeTimerButton.setAttribute("aria-pressed", String(isTimer));
+    this.modeSequencesButton.setAttribute("aria-pressed", String(!isTimer));
+    this.boardTitleEl.textContent = isTimer ? "수업 프리셋" : "수업 리듬";
+    this.boardSubTimerEl.hidden = !isTimer;
+    this.boardSubSequencesEl.hidden = isTimer;
+    if (!isTimer) this.syncSequencesPanel(true);
+  }
+
+  private sequenceTemplates(): SequenceTemplate[] {
+    return [...BUILT_IN_SEQUENCES, ...this.app.userSequences];
+  }
+
+  private syncSequencesPanel(force = false): void {
+    const signature = JSON.stringify(this.app.userSequences);
+    if (!force && this.sequencesRendered && signature === this.sequencesSignature) {
+      return;
+    }
+    this.sequencesSignature = signature;
+    this.sequencesRendered = true;
+    this.renderSequencesPanel();
+  }
+
+  private renderSequencesPanel(): void {
+    const templates = this.sequenceTemplates();
+    const cards = templates
+      .map((template, index) => {
+        const id = escapeHtml(template.id);
+        const label = escapeHtml(template.label);
+        const editable = !template.builtIn;
+        const badge = template.builtIn ? "기본" : "내 리듬";
+        return (
+          `<li class="sequence-card" data-sequence-card="${id}">` +
+          `<div class="sequence-card__body">` +
+          `<div class="sequence-card__top"><span class="sequence-card__index">${String(index + 1).padStart(2, "0")}</span>` +
+          `<span class="sequence-card__badge${editable ? " sequence-card__badge--mine" : ""}">${badge}</span></div>` +
+          `<h3 class="sequence-card__title">${label}</h3>` +
+          `<p class="sequence-card__steps">${escapeHtml(sequenceStepsSummary(template.steps))}</p>` +
+          `<p class="sequence-card__meta">${template.steps.length}단계 · 총 ${sequenceTotalMinutes(template)}분</p>` +
+          `</div>` +
+          `<div class="sequence-card__actions">` +
+          `<button type="button" class="btn btn--primary sequence-start" data-seq-start="${id}" aria-label="${label} 시작">${icon("play")}<span>시작</span></button>` +
+          `<div class="sequence-card__secondary">` +
+          (editable
+            ? `<button type="button" class="btn btn--outline btn--small" data-seq-edit="${id}" aria-label="${label} 편집">${icon("edit")}<span>편집</span></button>` +
+              `<button type="button" class="btn btn--outline btn--small" data-seq-delete="${id}" aria-label="${label} 삭제">${icon("trash")}<span>삭제</span></button>`
+            : `<button type="button" class="btn btn--outline btn--small" data-seq-duplicate="${id}" aria-label="${label} 복제">${icon("copy")}<span>복제</span></button>`) +
+          `</div>` +
+          `</div>` +
+          `</li>`
+        );
+      })
+      .join("");
+
+    this.sequencesPanel.innerHTML =
+      `<div class="sequence-panel__head">` +
+      `<button type="button" class="btn btn--outline" id="new-sequence-btn">${icon("plus")}<span>새 수업 리듬 만들기</span></button>` +
+      `<p class="sequence-panel__count">내 수업 리듬 ${this.app.userSequences.length}/${MAX_USER_SEQUENCES}</p>` +
+      `</div>` +
+      `<ul class="sequence-list">${cards}</ul>`;
+
+    this.sequencesPanel
+      .querySelector("#new-sequence-btn")
+      ?.addEventListener("click", (event) => {
+        void this.openSequenceEditor(
+          "create",
+          null,
+          event.currentTarget as HTMLElement,
+        );
+      });
+  }
+
+  private async openSequenceEditor(
+    mode: "create" | "edit" | "duplicate",
+    template: SequenceTemplate | null,
+    opener?: HTMLElement,
+  ): Promise<void> {
+    const result = await this.options.sequenceEditor.open(
+      {
+        mode,
+        ...(template ? { template } : {}),
+      },
+      opener,
+    );
+    if (!result) return;
+    const saved = this.app.saveUserSequence(result);
+    if (!saved) return;
+    // The modal restored focus to its opener, which may just have been
+    // re-rendered. Move focus to the saved sequence's start button.
+    this.syncSequencesPanel(true);
+    const start = this.sequencesPanel.querySelector<HTMLButtonElement>(
+      `[data-sequence-card="${saved.id}"] [data-seq-start]`,
+    );
+    start?.focus();
+  }
+
+  private async confirmDeleteSequence(
+    id: string,
+    opener?: HTMLElement,
+  ): Promise<void> {
+    const template = this.app.userSequences.find((item) => item.id === id);
+    if (!template) return;
+    const confirmed = await this.options.confirmDialog.open(
+      {
+        title: "수업 리듬을 삭제할까요?",
+        message: `“${template.label}” 수업 리듬을 삭제합니다. 되돌릴 수 없어요.`,
+        confirmLabel: "삭제",
+        cancelLabel: "취소",
+        tone: "danger",
+      },
+      opener,
+    );
+    if (!confirmed) return;
+    this.app.deleteUserSequence(id);
+    this.syncSequencesPanel(true);
+    this.sequencesPanel
+      .querySelector<HTMLButtonElement>("#new-sequence-btn")
+      ?.focus();
   }
 
   private showCustomError(): void {
@@ -265,7 +510,9 @@ export class HomeView {
   private syncStatus(): void {
     const { settings, muted, voiceStatus } = this.app;
     let voiceLabel = "음성 켜짐";
-    if (muted || !settings.voiceEnabled) {
+    if (settings.examMode) {
+      voiceLabel = "시험 모드 (무음)";
+    } else if (muted || !settings.voiceEnabled) {
       voiceLabel = "음성 꺼짐";
     } else if (voiceStatus === "unavailable") {
       voiceLabel = "차임·화면으로 안내";

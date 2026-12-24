@@ -31,5 +31,82 @@
       "type": "image/png",
       "purpose": "maskable"
     }
+  ],
+  "shortcuts": [
+    {
+      "name": "발표 3분",
+      "short_name": "발표 3분",
+      "description": "홈에서 발표 3분 타일을 선택한 상태로 열기",
+      "url": "./index.html?preset=presentation3#/home",
+      "icons": [
+        {
+          "src": "icons/icon-192.png",
+          "sizes": "192x192",
+          "type": "image/png"
+        }
+      ]
+    },
+    {
+      "name": "모둠 5분",
+      "short_name": "모둠 5분",
+      "description": "홈에서 모둠 5분 타일을 선택한 상태로 열기",
+      "url": "./index.html?preset=group5#/home",
+      "icons": [
+        {
+          "src": "icons/icon-192.png",
+          "sizes": "192x192",
+          "type": "image/png"
+        }
+      ]
+    },
+    {
+      "name": "지필 20분",
+      "short_name": "지필 20분",
+      "description": "홈에서 지필 20분 타일을 선택한 상태로 열기",
+      "url": "./index.html?preset=exam20#/home",
+      "icons": [
+        {
+          "src": "icons/icon-192.png",
+          "sizes": "192x192",
+          "type": "image/png"
+        }
+      ]
+    },
+    {
+      "name": "수업 리듬",
+      "short_name": "수업 리듬",
+      "description": "수업 리듬 목록을 바로 열기",
+      "url": "./index.html?view=sequences#/home",
+      "icons": [
+        {
+          "src": "icons/icon-192.png",
+          "sizes": "192x192",
+          "type": "image/png"
+        }
+      ]
+    }
+  ],
+  "screenshots": [
+    {
+      "src": "screenshots/home-wide.png",
+      "sizes": "1280x720",
+      "type": "image/png",
+      "form_factor": "wide",
+      "label": "홈 화면의 수업 프리셋"
+    },
+    {
+      "src": "screenshots/timer-wide.png",
+      "sizes": "1280x720",
+      "type": "image/png",
+      "form_factor": "wide",
+      "label": "큰 숫자와 자막 배너가 보이는 타이머 실행 화면"
+    },
+    {
+      "src": "screenshots/home-narrow.png",
+      "sizes": "540x960",
+      "type": "image/png",
+      "form_factor": "narrow",
+      "label": "모바일 홈 화면"
+    }
   ]
 }

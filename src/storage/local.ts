@@ -3,6 +3,7 @@ import {
   findBuiltInPreset,
   isPresetId,
 } from "../domain/presets";
+import { sanitizeSequenceRun } from "../domain/sequences";
 import {
   MAX_MINUTES,
   MAX_PLANNED_MS,
@@ -13,35 +14,52 @@ import {
 import type {
   ActiveTimer,
   ActiveTimerStatus,
+  AutoReturnSeconds,
+  ChimePattern,
   FocusSound,
   Milestone,
   PresetId,
   RecentPreset,
+  SequenceRun,
   Settings,
   Theme,
   TimerKind,
   VoiceRate,
 } from "../domain/types";
 
-export const STORAGE_NAMESPACE = "talking-timer:v1";
+export const STORAGE_NAMESPACE = "talking-timer:v2";
+export const LEGACY_V1_NAMESPACE = "talking-timer:v1";
 
 export const STORAGE_KEYS = {
   settings: `${STORAGE_NAMESPACE}:settings`,
   active: `${STORAGE_NAMESPACE}:active`,
   recent: `${STORAGE_NAMESPACE}:recent`,
+  announcements: `${STORAGE_NAMESPACE}:announcements`,
+  sequences: `${STORAGE_NAMESPACE}:sequences`,
+} as const;
+
+export const LEGACY_V1_KEYS = {
+  settings: `${LEGACY_V1_NAMESPACE}:settings`,
+  active: `${LEGACY_V1_NAMESPACE}:active`,
+  recent: `${LEGACY_V1_NAMESPACE}:recent`,
 } as const;
 
 export const DEFAULT_SETTINGS: Readonly<Settings> = Object.freeze({
   voiceEnabled: true,
   voiceRate: 1.0,
+  preferredVoiceURI: null,
   announce5: true,
   announce1: true,
   announce10: false,
   chimeEnabled: true,
+  chimePattern: "double",
   focusSound: "none",
   focusVolume: 40,
   theme: "light",
   reducedMotion: false,
+  examMode: false,
+  fullscreenOnStart: false,
+  autoReturnSeconds: 0,
   wakeLock: true,
   customMinutes: 25,
 });
@@ -58,7 +76,9 @@ const FOCUS_SOUNDS: readonly FocusSound[] = [
   "brown",
   "rain",
 ];
-const THEMES: readonly Theme[] = ["light", "dark", "contrast"];
+const THEMES: readonly Theme[] = ["light", "dark", "contrast", "chalkboard"];
+const CHIME_PATTERNS: readonly ChimePattern[] = ["double", "triple"];
+const AUTO_RETURN_SECONDS: readonly AutoReturnSeconds[] = [0, 10, 30];
 const KINDS: readonly TimerKind[] = ["focus", "break"];
 const STATUSES: readonly ActiveTimerStatus[] = ["running", "paused", "finished"];
 const MILESTONES: readonly Milestone[] = [
@@ -147,6 +167,15 @@ export function sanitizeSettings(raw: unknown): Settings {
     return typeof value === "boolean" ? value : (defaults[key] as boolean);
   };
 
+  const preferredVoice =
+    raw.preferredVoiceURI === null
+      ? null
+      : typeof raw.preferredVoiceURI === "string" &&
+          raw.preferredVoiceURI.trim().length >= 1 &&
+          raw.preferredVoiceURI.trim().length <= 200
+        ? raw.preferredVoiceURI.trim()
+        : defaults.preferredVoiceURI;
+
   const focusVolume =
     isFiniteNumber(raw.focusVolume) && raw.focusVolume >= 0 && raw.focusVolume <= 100
       ? Math.round(raw.focusVolume)
@@ -160,29 +189,40 @@ export function sanitizeSettings(raw: unknown): Settings {
       ? raw.customMinutes
       : defaults.customMinutes;
 
+  const autoReturnSeconds = AUTO_RETURN_SECONDS.includes(
+    raw.autoReturnSeconds as AutoReturnSeconds,
+  )
+    ? (raw.autoReturnSeconds as AutoReturnSeconds)
+    : defaults.autoReturnSeconds;
+
   return {
     voiceEnabled: bool("voiceEnabled"),
     voiceRate: VOICE_RATES.includes(raw.voiceRate as VoiceRate)
       ? (raw.voiceRate as VoiceRate)
       : defaults.voiceRate,
+    preferredVoiceURI: preferredVoice,
     announce5: bool("announce5"),
     announce1: bool("announce1"),
     announce10: bool("announce10"),
     chimeEnabled: bool("chimeEnabled"),
+    chimePattern: isOneOf(raw.chimePattern, CHIME_PATTERNS)
+      ? raw.chimePattern
+      : defaults.chimePattern,
     focusSound: isOneOf(raw.focusSound, FOCUS_SOUNDS)
       ? raw.focusSound
       : defaults.focusSound,
     focusVolume,
     theme: isOneOf(raw.theme, THEMES) ? raw.theme : defaults.theme,
     reducedMotion: bool("reducedMotion"),
+    examMode: bool("examMode"),
+    fullscreenOnStart: bool("fullscreenOnStart"),
+    autoReturnSeconds,
     wakeLock: bool("wakeLock"),
     customMinutes,
   };
 }
 
-export function loadSettings(
-  storage?: KeyValueStorage | null,
-): Settings {
+export function loadSettings(storage?: KeyValueStorage | null): Settings {
   const store = resolveStorage(storage);
   return sanitizeSettings(readJson(store, STORAGE_KEYS.settings));
 }
@@ -299,6 +339,20 @@ export function sanitizeActive(raw: unknown): ActiveTimer | null {
     ? canonicalFired(raw.fired.filter(isMilestone))
     : [];
 
+  let sequence: SequenceRun | null = null;
+  if (raw.sequence != null) {
+    const run = sanitizeSequenceRun(raw.sequence);
+    if (!run) return null;
+    const step = run.steps[run.stepIndex];
+    if (!step) return null;
+    if (raw.presetId !== step.presetId) return null;
+    if (label !== step.label) return null;
+    if (raw.kind !== step.kind) return null;
+    if (raw.plannedMs < step.minutes * MINUTE_MS) return null;
+    if (run.pendingNextAt != null && raw.status !== "finished") return null;
+    sequence = run;
+  }
+
   const base = {
     presetId: raw.presetId,
     label,
@@ -308,37 +362,40 @@ export function sanitizeActive(raw: unknown): ActiveTimer | null {
     fired,
   };
 
+  let active: ActiveTimer;
+
   if (raw.status === "running") {
     if (!isFiniteNumber(raw.endsAt)) return null;
-    return {
+    active = {
       ...base,
       status: "running",
       endsAt: raw.endsAt,
       remainingMs: null,
       finishedAt: null,
     };
-  }
-
-  if (raw.status === "paused") {
+  } else if (raw.status === "paused") {
     if (!isFiniteNumber(raw.remainingMs) || raw.remainingMs < 0) return null;
     if (raw.remainingMs > MAX_PLANNED_MS) return null;
-    return {
+    active = {
       ...base,
       status: "paused",
       endsAt: null,
       remainingMs: raw.remainingMs,
       finishedAt: null,
     };
+  } else {
+    if (!isFiniteNumber(raw.finishedAt) || raw.finishedAt <= 0) return null;
+    active = {
+      ...base,
+      status: "finished",
+      endsAt: null,
+      remainingMs: null,
+      finishedAt: raw.finishedAt,
+    };
   }
 
-  if (!isFiniteNumber(raw.finishedAt) || raw.finishedAt <= 0) return null;
-  return {
-    ...base,
-    status: "finished",
-    endsAt: null,
-    remainingMs: null,
-    finishedAt: raw.finishedAt,
-  };
+  if (sequence) active.sequence = sequence;
+  return active;
 }
 
 /**
@@ -395,4 +452,46 @@ export function clearActive(storage?: KeyValueStorage | null): void {
 /** Exposed for callers that need a validated preset id from storage. */
 export function isKnownPresetId(value: unknown): value is PresetId {
   return isPresetId(value);
+}
+
+/* -------------------------------------------------------------------------- */
+/* v1 → v2 migration                                                          */
+/* -------------------------------------------------------------------------- */
+
+/**
+ * Copies v1 settings/recent/active into v2 keys when the v2 key is still
+ * absent. Existing v2 keys are never overwritten and v1 keys are kept for
+ * rollback safety.
+ */
+export function migrateV1Storage(
+  now: number,
+  storage?: KeyValueStorage | null,
+): void {
+  const store = resolveStorage(storage);
+  if (!store) return;
+
+  const hasV2Settings = store.getItem(STORAGE_KEYS.settings) != null;
+  if (!hasV2Settings) {
+    const legacySettings = readJson(store, LEGACY_V1_KEYS.settings);
+    if (legacySettings !== undefined) {
+      writeJson(store, STORAGE_KEYS.settings, sanitizeSettings(legacySettings));
+    }
+  }
+
+  const hasV2Recent = store.getItem(STORAGE_KEYS.recent) != null;
+  if (!hasV2Recent) {
+    const legacyRecent = readJson(store, LEGACY_V1_KEYS.recent);
+    if (legacyRecent !== undefined) {
+      writeJson(store, STORAGE_KEYS.recent, sanitizeRecent(legacyRecent));
+    }
+  }
+
+  const hasV2Active = store.getItem(STORAGE_KEYS.active) != null;
+  if (!hasV2Active) {
+    const legacyActive = readJson(store, LEGACY_V1_KEYS.active);
+    if (legacyActive !== undefined) {
+      const active = restoreActive(legacyActive, now);
+      if (active) writeJson(store, STORAGE_KEYS.active, active);
+    }
+  }
 }

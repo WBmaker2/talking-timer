@@ -1,4 +1,17 @@
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import { defineConfig, type Plugin } from "vite";
+
+const ROOT_DIR = fileURLToPath(new URL(".", import.meta.url));
+const pkg = JSON.parse(
+  readFileSync(resolve(ROOT_DIR, "package.json"), "utf8"),
+) as { version: string };
+
+const APP_URL = "https://wbmaker2.github.io/talking-timer/";
+const BUILD_ID = (
+  process.env.GITHUB_SHA?.slice(0, 7) ?? Date.now().toString(36)
+).replace(/[^A-Za-z0-9_-]/g, "").slice(0, 24) || "dev";
 
 /**
  * The production build gets a strict CSP. It is injected only at build time so
@@ -31,11 +44,38 @@ function injectCsp(): Plugin {
   };
 }
 
+/**
+ * Stamps the build id into dist/sw.js so every deployment gets a fresh cache
+ * name. A missing placeholder or sw.js fails the build loudly.
+ */
+function stampServiceWorker(buildId: string): Plugin {
+  return {
+    name: "talking-timer:stamp-sw",
+    apply: "build",
+    closeBundle() {
+      const swPath = resolve(ROOT_DIR, "dist", "sw.js");
+      if (!existsSync(swPath)) {
+        throw new Error("dist/sw.js is missing after build.");
+      }
+      const source = readFileSync(swPath, "utf8");
+      if (!source.includes("__BUILD_ID__")) {
+        throw new Error("dist/sw.js is missing the __BUILD_ID__ placeholder.");
+      }
+      writeFileSync(swPath, source.replaceAll("__BUILD_ID__", buildId));
+    },
+  };
+}
+
 export default defineConfig({
   // Relative base lets the same build work at a domain root or a GitHub Pages
   // project path without any rebuild.
   base: "./",
-  plugins: [injectCsp()],
+  define: {
+    __APP_VERSION__: JSON.stringify(pkg.version),
+    __APP_URL__: JSON.stringify(APP_URL),
+    __BUILD_ID__: JSON.stringify(BUILD_ID),
+  },
+  plugins: [injectCsp(), stampServiceWorker(BUILD_ID)],
   build: {
     target: "es2022",
     cssCodeSplit: false,

@@ -9,6 +9,7 @@ import {
 import type { ActiveTimer, Settings } from "../../src/domain/types";
 import {
   DEFAULT_SETTINGS,
+  LEGACY_V1_KEYS,
   MAX_RECENT,
   STORAGE_KEYS,
   addRecent,
@@ -17,6 +18,7 @@ import {
   loadActiveForBoot,
   loadRecent,
   loadSettings,
+  migrateV1Storage,
   recentLabel,
   recentTimerLabel,
   restoreActive,
@@ -47,8 +49,15 @@ const MIN = 60_000;
 const HOUR = 60 * MIN;
 
 describe("storage keys and settings validation", () => {
-  it("uses the talking-timer:v1 namespace", () => {
+  it("uses the talking-timer:v2 namespace and keeps the legacy v1 keys", () => {
     expect(STORAGE_KEYS).toEqual({
+      settings: "talking-timer:v2:settings",
+      active: "talking-timer:v2:active",
+      recent: "talking-timer:v2:recent",
+      announcements: "talking-timer:v2:announcements",
+      sequences: "talking-timer:v2:sequences",
+    });
+    expect(LEGACY_V1_KEYS).toEqual({
       settings: "talking-timer:v1:settings",
       active: "talking-timer:v1:active",
       recent: "talking-timer:v1:recent",
@@ -71,28 +80,38 @@ describe("storage keys and settings validation", () => {
     const sanitized = sanitizeSettings({
       voiceEnabled: false,
       voiceRate: 0.8,
+      preferredVoiceURI: "ko-local-1",
       announce5: false,
       announce1: false,
       announce10: true,
       chimeEnabled: false,
+      chimePattern: "triple",
       focusSound: "rain",
       focusVolume: 65,
-      theme: "contrast",
+      theme: "chalkboard",
       reducedMotion: true,
+      examMode: true,
+      fullscreenOnStart: true,
+      autoReturnSeconds: 30,
       wakeLock: false,
       customMinutes: 45,
     });
     expect(sanitized).toEqual({
       voiceEnabled: false,
       voiceRate: 0.8,
+      preferredVoiceURI: "ko-local-1",
       announce5: false,
       announce1: false,
       announce10: true,
       chimeEnabled: false,
+      chimePattern: "triple",
       focusSound: "rain",
       focusVolume: 65,
-      theme: "contrast",
+      theme: "chalkboard",
       reducedMotion: true,
+      examMode: true,
+      fullscreenOnStart: true,
+      autoReturnSeconds: 30,
       wakeLock: false,
       customMinutes: 45,
     });
@@ -100,18 +119,34 @@ describe("storage keys and settings validation", () => {
     const bad = sanitizeSettings({
       voiceEnabled: "yes",
       voiceRate: 2.5,
+      preferredVoiceURI: 42,
       announce5: 0,
       announce1: null,
       announce10: "true",
       chimeEnabled: 1,
+      chimePattern: "quadruple",
       focusSound: "cafe",
       focusVolume: 140,
       theme: "neon",
       reducedMotion: "no",
+      examMode: "yes",
+      fullscreenOnStart: 1,
+      autoReturnSeconds: 15,
       wakeLock: undefined,
       customMinutes: 0,
     });
     expect(bad).toEqual(DEFAULT_SETTINGS);
+
+    expect(sanitizeSettings({ autoReturnSeconds: 10 }).autoReturnSeconds).toBe(10);
+    expect(sanitizeSettings({ autoReturnSeconds: 20 }).autoReturnSeconds).toBe(0);
+    expect(sanitizeSettings({ preferredVoiceURI: "   " }).preferredVoiceURI).toBeNull();
+    expect(sanitizeSettings({ preferredVoiceURI: "voice-uri" }).preferredVoiceURI).toBe(
+      "voice-uri",
+    );
+    expect(sanitizeSettings({ chimePattern: "triple" }).chimePattern).toBe("triple");
+    expect(sanitizeSettings({ theme: "chalkboard" }).theme).toBe("chalkboard");
+    expect(sanitizeSettings({ examMode: true }).examMode).toBe(true);
+    expect(sanitizeSettings({ fullscreenOnStart: true }).fullscreenOnStart).toBe(true);
 
     expect(sanitizeSettings({ voiceRate: 0.7 }).voiceRate).toBe(1.0);
     expect(sanitizeSettings({ focusVolume: -1 }).focusVolume).toBe(40);
@@ -342,6 +377,145 @@ describe("active timer validation and recovery", () => {
     expect(storage.getItem(STORAGE_KEYS.active)).toBeNull();
 
     saveActive(null, storage);
+    expect(storage.getItem(STORAGE_KEYS.active)).toBeNull();
+  });
+});
+
+describe("v1 → v2 storage migration", () => {
+  it("copies legacy settings, recent presets, and a recoverable active timer once", () => {
+    const storage = new MemoryStorage();
+    storage.setItem(
+      LEGACY_V1_KEYS.settings,
+      JSON.stringify({
+        voiceEnabled: false,
+        voiceRate: 1.2,
+        announce10: true,
+        theme: "dark",
+        focusSound: "brown",
+        focusVolume: 55,
+        customMinutes: 40,
+      }),
+    );
+    storage.setItem(
+      LEGACY_V1_KEYS.recent,
+      JSON.stringify([
+        { presetId: "group5", minutes: 5, usedAt: 200 },
+        { presetId: "custom", minutes: 40, usedAt: 100 },
+      ]),
+    );
+    storage.setItem(
+      LEGACY_V1_KEYS.active,
+      JSON.stringify({
+        presetId: "group5",
+        label: "모둠 5분",
+        kind: "focus",
+        status: "running",
+        plannedMs: 5 * MIN,
+        startedAt: T0 - 30_000,
+        endsAt: T0 + 270_000,
+        remainingMs: null,
+        finishedAt: null,
+        fired: ["start"],
+      }),
+    );
+
+    migrateV1Storage(T0, storage);
+
+    expect(storage.getItem(STORAGE_KEYS.settings)).not.toBeNull();
+    const settings = loadSettings(storage);
+    expect(settings).toMatchObject({
+      voiceEnabled: false,
+      voiceRate: 1.2,
+      preferredVoiceURI: null,
+      announce10: true,
+      theme: "dark",
+      focusSound: "brown",
+      focusVolume: 55,
+      customMinutes: 40,
+      // v2 defaults for fields that did not exist in v1
+      chimePattern: "double",
+      examMode: false,
+      fullscreenOnStart: false,
+      autoReturnSeconds: 0,
+    });
+    // Legacy keys are kept for rollback safety.
+    expect(storage.getItem(LEGACY_V1_KEYS.settings)).not.toBeNull();
+
+    const recent = loadRecent(storage);
+    expect(recent.map((entry) => entry.presetId)).toEqual(["group5", "custom"]);
+
+    const active = loadActiveForBoot(T0, storage);
+    expect(active).toMatchObject({
+      presetId: "group5",
+      label: "모둠 5분",
+      status: "running",
+      fired: ["start"],
+    });
+    expect(active?.sequence).toBeUndefined();
+    expect(storage.getItem(LEGACY_V1_KEYS.active)).not.toBeNull();
+  });
+
+  it("never overwrites existing v2 data and is safe to run repeatedly", () => {
+    const storage = new MemoryStorage();
+    storage.setItem(
+      LEGACY_V1_KEYS.settings,
+      JSON.stringify({ theme: "contrast", customMinutes: 10 }),
+    );
+    storage.setItem(
+      LEGACY_V1_KEYS.recent,
+      JSON.stringify([{ presetId: "cleanup2", minutes: 2, usedAt: 1 }]),
+    );
+    storage.setItem(
+      STORAGE_KEYS.settings,
+      JSON.stringify({ ...DEFAULT_SETTINGS, theme: "dark", customMinutes: 77 }),
+    );
+    storage.setItem(
+      STORAGE_KEYS.recent,
+      JSON.stringify([{ presetId: "exam20", minutes: 20, usedAt: 9 }]),
+    );
+
+    migrateV1Storage(T0, storage);
+    migrateV1Storage(T0 + 1000, storage);
+
+    expect(loadSettings(storage).theme).toBe("dark");
+    expect(loadSettings(storage).customMinutes).toBe(77);
+    expect(loadRecent(storage)).toEqual([
+      { presetId: "exam20", minutes: 20, usedAt: 9 },
+    ]);
+  });
+
+  it("drops expired legacy active timers and does not create a v2 active key", () => {
+    const storage = new MemoryStorage();
+    storage.setItem(
+      LEGACY_V1_KEYS.active,
+      JSON.stringify({
+        presetId: "cleanup2",
+        label: "정리 2분",
+        kind: "focus",
+        status: "finished",
+        plannedMs: 2 * MIN,
+        startedAt: T0 - 2 * 60 * MIN,
+        endsAt: null,
+        remainingMs: null,
+        finishedAt: T0 - 61 * MIN,
+        fired: ["start", "min1", "finish"],
+      }),
+    );
+
+    migrateV1Storage(T0, storage);
+    expect(storage.getItem(STORAGE_KEYS.active)).toBeNull();
+    expect(loadActiveForBoot(T0, storage)).toBeNull();
+  });
+
+  it("tolerates corrupted legacy JSON", () => {
+    const storage = new MemoryStorage();
+    storage.setItem(LEGACY_V1_KEYS.settings, "{broken");
+    storage.setItem(LEGACY_V1_KEYS.recent, "not json");
+    storage.setItem(LEGACY_V1_KEYS.active, "[]");
+
+    expect(() => migrateV1Storage(T0, storage)).not.toThrow();
+    expect(storage.getItem(STORAGE_KEYS.settings)).toBeNull();
+    expect(storage.getItem(STORAGE_KEYS.recent)).toBeNull();
     expect(storage.getItem(STORAGE_KEYS.active)).toBeNull();
   });
 });

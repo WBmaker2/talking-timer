@@ -383,6 +383,23 @@ describe("dueAnnouncements", () => {
     );
   });
 
+  it("uses announcement overrides for start and finish milestones", () => {
+    const overrides = {
+      presentation3: {
+        start: "{분}분 발표, 시작합니다!",
+        finish: "발표를 마쳐 주세요. 수고했어요.",
+      },
+    };
+    let timer = builtin("presentation3");
+    const start = dueAnnouncements(timer, settings(), T0, overrides);
+    expect(start.speak).toEqual(["삼분 발표, 시작합니다!"]);
+    timer = start.next;
+    timer = dueAnnouncements(timer, settings(), T0 + 120_000, overrides).next;
+    const finish = dueAnnouncements(timer, settings(), T0 + 180_000, overrides);
+    expect(finish.speak).toEqual(["발표를 마쳐 주세요. 수고했어요."]);
+    expect(finish.next.status).toBe("finished");
+  });
+
   it("repairs a damaged running timer whose finish was already fired", () => {
     const s = settings();
     const damaged: ActiveTimer = {
