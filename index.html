@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="ko" data-theme="light">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+    <meta
+      name="description"
+      content="프리셋 하나로 시작하고 한국어 음성과 큰 숫자로 남은 시간을 알려주는 교실용 타이머"
+    />
+    <meta name="theme-color" content="#F7F7F8" />
+    <meta name="color-scheme" content="light dark" />
+    <!--CSP-->
+    <link rel="manifest" href="./manifest.webmanifest" />
+    <link rel="icon" type="image/svg+xml" href="./favicon.svg" />
+    <link rel="apple-touch-icon" href="./icons/apple-touch-icon.png" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-title" content="교실 타이머" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="default" />
+    <title>말하는 교실 타이머</title>
+  </head>
+  <body>
+    <a class="skip-link" id="skip-link" href="#main-content">본문으로 건너뛰기</a>
+    <div id="app"></div>
+    <noscript>
+      <p class="noscript-message">
+        이 타이머를 사용하려면 브라우저의 JavaScript를 켜 주세요.
+      </p>
+    </noscript>
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>
